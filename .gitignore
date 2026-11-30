@@ -1,0 +1,33 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.ruff_cache/
+.pytest_cache/
+.mypy_cache/
+*.egg-info/
+build/
+dist/
+
+# Compiled binaries & build intermediates (attach prebuilt DLL zip to GitHub Releases)
+*.dll
+*.lib
+*.exp
+*.obj
+*.pdb
+*.ilk
+.cache/
+
+# Model weights, exported ONNX, and GPU-specific TensorRT plans/caches
+vsgmfss_fortuna/models/
+*.pkl
+*.pth
+*.onnx
+*.plan
+*.cache
+
+# Local media & benchmark outputs
+*.mkv
+*.mp4
+*.npz
+*.json.bak
+*.log

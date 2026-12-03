@@ -48,9 +48,34 @@ def _select_mode(splits, *, same_kv=True, paired=False):
         return 0
     if ov == "32x64":
         return 1
+    if ov == "64x64_ldg" and not paired:
+        return 2
     # Auto: 32x64 (3 CTAs/SM = 12w/SM) for Coarse single-pass (splits <= 2, not paired);
-    # 64x64 branchless (2 CTAs/SM = 8w/SM, single-kernel fused) for Fine and paired passes.
-    return 1 if (splits <= 2 and not paired) else 0
+    # 64x64 LDG.E.128.CONSTANT weights (mode=2) for Fine single-pass (splits > 2, not paired);
+    # 64x64 branchless (2 CTAs/SM = 8w/SM, single-kernel fused) for paired passes.
+    if not paired:
+        return 1 if splits <= 2 else 2
+    return 0
+
+
+def _pack_mma_b_u4_fa2(w: torch.Tensor) -> torch.Tensor:
+    n, k = w.shape
+    v = w.detach().to(dtype=torch.float16).contiguous().reshape(n // 16, 2, 8, k // 16, 2, 4, 2)
+    packed = v.permute(3, 0, 2, 5, 1, 4, 6).contiguous().reshape(k // 16, n // 16, 32, 8)
+    if not torch.isfinite(packed).all():
+        raise ValueError("Non-finite value detected in FA2 LDG weight buffer")
+    return packed
+
+
+@torch.no_grad()
+def pack_fa2_weights_sm89(block) -> None:
+    """Prepack folded W_q, W_merge, W_cross [128,128] into MMA B-fragment uint4 lane order."""
+    if hasattr(block, "sm89_wq_ldg"):
+        return
+    sa, ca = block.self_attn, block.cross_attn_ffn
+    block.register_buffer("sm89_wq_ldg", _pack_mma_b_u4_fa2(sa.q_proj.weight), persistent=False)
+    block.register_buffer("sm89_wm_ldg", _pack_mma_b_u4_fa2(sa.merge.weight), persistent=False)
+    block.register_buffer("sm89_wc_ldg", _pack_mma_b_u4_fa2(ca.q_proj.weight), persistent=False)
 
 
 @lru_cache(maxsize=1)
@@ -158,14 +183,38 @@ def _weights_ok(block):
     return True
 
 
-def _meta_ok(meta, device):
-    return (
-        meta is not None
-        and meta.is_cuda
-        and meta.device == device
-        and meta.dtype == torch.int32
-        and meta.is_contiguous()
-    )
+def _meta_ok(meta, device, *, total_tokens=None):
+    if (
+        meta is None
+        or not isinstance(meta, torch.Tensor)
+        or not meta.is_cuda
+        or meta.device != device
+        or meta.dtype != torch.int32
+        or not meta.is_contiguous()
+        or meta.ndim != 2
+        or meta.shape[0] != 3
+        or meta.shape[1] <= 0
+    ):
+        return False
+    if total_tokens is not None:
+        if total_tokens <= 0:
+            return False
+        if (
+            getattr(meta, "_fa2_validated_len", None) != total_tokens
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            offs, lens, rows = meta[0], meta[1], meta[2]
+            ok = bool(
+                (offs >= 0).all().item()
+                and (lens > 0).all().item()
+                and (rows >= 0).all().item()
+                and (rows < lens).all().item()
+                and ((offs + lens) <= total_tokens).all().item()
+            )
+            if not ok:
+                return False
+            meta._fa2_validated_len = total_tokens
+    return True
 
 
 def can_run_folded(query, target, block, *, cross):
@@ -183,11 +232,26 @@ def can_run_folded(query, target, block, *, cross):
 
 
 def folded_uniform(query, target, layout, block, *, cross, paired=False):
+    if not can_run_folded(query, target, block, cross=cross):
+        raise ValueError("Invalid query/target/block bindings for folded_uniform")
     sa, ca = block.self_attn, block.cross_attn_ffn
     streams = query.shape[0]
-    num_wins = layout.splits * layout.splits
-    win_len = layout.wh * layout.ww
-    mode = _select_mode(layout.splits, paired=paired)
+    splits = int(layout.splits)
+    num_wins = splits * splits
+    win_len = int(layout.wh) * int(layout.ww)
+    if splits <= 0 or win_len <= 0 or num_wins * win_len != query.shape[1]:
+        raise ValueError(
+            f"folded_uniform layout mismatch: splits={splits}, wh={layout.wh}, ww={layout.ww}, "
+            f"query tokens={query.shape[1]}"
+        )
+    mode = _select_mode(splits, paired=paired)
+    if mode == 2 and (cross or paired):
+        mode = 0
+    if mode == 2 and not hasattr(block, "sm89_wq_ldg"):
+        pack_fa2_weights_sm89(block)
+    wq_ptr = 0 if cross else (block.sm89_wq_ldg.data_ptr() if mode == 2 else sa.q_proj.weight.data_ptr())
+    wm_ptr = 0 if cross else (block.sm89_wm_ldg.data_ptr() if mode == 2 else sa.merge.weight.data_ptr())
+    wc_ptr = 0 if cross else (block.sm89_wc_ldg.data_ptr() if mode == 2 else ca.q_proj.weight.data_ptr())
     out = torch.empty_like(query, memory_format=torch.contiguous_format)
     upd = out if cross else torch.empty_like(out)
 
@@ -199,11 +263,11 @@ def folded_uniform(query, target, layout, block, *, cross, paired=False):
             target.data_ptr(),
             out.data_ptr(),
             upd.data_ptr(),
-            0 if cross else sa.q_proj.weight.data_ptr(),
-            0 if cross else sa.merge.weight.data_ptr(),
+            wq_ptr,
+            wm_ptr,
             0 if cross else sa.norm1.weight.data_ptr(),
             0 if cross else sa.norm1.bias.data_ptr(),
-            0 if cross else ca.q_proj.weight.data_ptr(),
+            wc_ptr,
             streams,
             num_wins,
             win_len,
@@ -224,9 +288,20 @@ def folded_uniform(query, target, layout, block, *, cross, paired=False):
 
 
 def folded_ragged_layout(query, target, layout, block, *, cross, paired=False):
+    if not can_run_folded(query, target, block, cross=cross):
+        raise ValueError("Invalid query/target/block bindings for folded_ragged_layout")
+    meta = getattr(layout, "subwin_tiles_64", None)
+    if not _meta_ok(meta, query.device, total_tokens=query.shape[1]):
+        raise ValueError("Invalid or out-of-bounds subwin_tiles_64 metadata for folded_ragged_layout")
     sa, ca = block.self_attn, block.cross_attn_ffn
     mode = _select_mode(layout.splits, paired=paired)
-    meta = layout.subwin_tiles_64
+    if mode == 2 and (cross or paired):
+        mode = 0
+    if mode == 2 and not hasattr(block, "sm89_wq_ldg"):
+        pack_fa2_weights_sm89(block)
+    wq_ptr = 0 if cross else (block.sm89_wq_ldg.data_ptr() if mode == 2 else sa.q_proj.weight.data_ptr())
+    wm_ptr = 0 if cross else (block.sm89_wm_ldg.data_ptr() if mode == 2 else sa.merge.weight.data_ptr())
+    wc_ptr = 0 if cross else (block.sm89_wc_ldg.data_ptr() if mode == 2 else ca.q_proj.weight.data_ptr())
     out = torch.empty_like(query, memory_format=torch.contiguous_format)
     upd = out if cross else torch.empty_like(out)
 
@@ -239,11 +314,11 @@ def folded_ragged_layout(query, target, layout, block, *, cross, paired=False):
             out.data_ptr(),
             upd.data_ptr(),
             meta.data_ptr(),
-            0 if cross else sa.q_proj.weight.data_ptr(),
-            0 if cross else sa.merge.weight.data_ptr(),
+            wq_ptr,
+            wm_ptr,
             0 if cross else sa.norm1.weight.data_ptr(),
             0 if cross else sa.norm1.bias.data_ptr(),
-            0 if cross else ca.q_proj.weight.data_ptr(),
+            wc_ptr,
             query.shape[0],
             meta.shape[1],
             query.stride(0),
@@ -265,7 +340,7 @@ def folded_ragged_layout(query, target, layout, block, *, cross, paired=False):
 def can_run_ragged_layout(query, target, layout, block, *, cross):
     if not can_run_folded(query, target, block, cross=cross):
         return False
-    return _meta_ok(getattr(layout, "subwin_tiles_64", None), query.device)
+    return _meta_ok(getattr(layout, "subwin_tiles_64", None), query.device, total_tokens=query.shape[1])
 
 
 def can_run_endpoint(queries, keys, values):
@@ -293,11 +368,19 @@ def can_run_endpoint(queries, keys, values):
 
 
 def endpoint_attention_cuda(queries, keys, values, layout, *, same_kv):
+    if not can_run_endpoint(queries, keys, values):
+        raise ValueError("Invalid endpoint tensors for endpoint_attention_cuda")
     streams = len(queries)
-    num_wins = layout.splits * layout.splits
-    win_len = layout.wh * layout.ww
+    splits = int(layout.splits)
+    num_wins = splits * splits
+    win_len = int(layout.wh) * int(layout.ww)
+    if splits <= 0 or win_len <= 0 or num_wins * win_len != queries[0].shape[1]:
+        raise ValueError(
+            f"endpoint_attention_cuda layout mismatch: splits={splits}, wh={layout.wh}, ww={layout.ww}, "
+            f"tokens={queries[0].shape[1]}"
+        )
     out = queries[0].new_empty((streams, queries[0].shape[1], 128))
-    mode = _select_mode(layout.splits, same_kv=same_kv)
+    mode = _select_mode(splits, same_kv=same_kv)
 
     def pad4(seq):
         ptrs = [t.data_ptr() for t in seq]
@@ -342,8 +425,17 @@ def can_run_dense(q, k, v, shift):
 
 
 def dense_tiled_cuda(q, k, v, splits, wh, ww, swap, *, same_kv):
+    if not can_run_dense(q, k, v, False):
+        raise ValueError("Invalid q/k/v bindings for dense_tiled_cuda")
+    splits_i, wh_i, ww_i = int(splits), int(wh), int(ww)
+    num_wins = splits_i * splits_i
+    win_len = wh_i * ww_i
+    if splits_i <= 0 or wh_i <= 0 or ww_i <= 0 or num_wins * win_len != q.shape[1]:
+        raise ValueError(
+            f"dense_tiled_cuda window mismatch: splits={splits_i}, wh={wh_i}, ww={ww_i}, tokens={q.shape[1]}"
+        )
     out = torch.empty(q.shape, device=q.device, dtype=q.dtype)
-    mode = _select_mode(splits, same_kv=same_kv)
+    mode = _select_mode(splits_i, same_kv=same_kv)
     lib = _library()
     stream = torch.cuda.current_stream(q.device)
     _checked(
@@ -353,8 +445,8 @@ def dense_tiled_cuda(q, k, v, splits, wh, ww, swap, *, same_kv):
             v.data_ptr(),
             out.data_ptr(),
             q.shape[0],
-            splits * splits,
-            wh * ww,
+            num_wins,
+            win_len,
             q.stride(0),
             k.stride(0),
             v.stride(0),

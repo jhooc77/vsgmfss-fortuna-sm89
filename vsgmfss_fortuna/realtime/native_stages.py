@@ -1,49 +1,55 @@
 """Native 544x960 GMFlow stage backends for the RTX 4070 Ti.
 
-NativeBackbone(2) accepts the installed model's normalized NCHW input.
-NativeBackbone(1).encode(rgb) takes one [0,1] RGB endpoint and returns
-(fine, coarse) features for caller-managed reuse. NativeUpsampler accepts
-the installed packed mask input; its upsample method also performs the
-original 4x convex reconstruction. Warm up each method before graph capture.
-Create a stage instance per concurrently executing CUDA stream.
+NativeUpsampler defaults to the Phase C Zero-TRT, Zero-Triton SM89 CUDA mask +
+fused 4x convex upsampler (PhaseCMaskUpsampler via motion_sm89.dll) and requires
+no TensorRT .plan files. Legacy TensorRT stages remain available via lazy imports
+when GMFSS_DISABLE_MOTION_SM89=1 or when NativeBackbone is explicitly instantiated.
 """
 
+from functools import lru_cache
 from pathlib import Path
 import warnings
 
-import tensorrt as trt
 import torch
-import triton
-import triton.language as tl
 from torch import nn
-from vsgmfss_fortuna.realtime.flow_kernels import convex
+
+from .phaseC_motion import PhaseCMaskUpsampler, motion_sm89_enabled
 
 ROOT = Path(__file__).resolve().parent
 
 
-@triton.jit
-def _normalize_rgb(
-    X,
-    Y,
-    SB: tl.constexpr,
-    SC: tl.constexpr,
-    SH: tl.constexpr,
-    SW: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    b = tl.program_id(1)
-    h, w = i // 960, i % 960
-    for ch in tl.static_range(3):
-        x = tl.load(X + b * SB + ch * SC + h * SH + w * SW, h < 544, 0).to(tl.float32)
-        mean = 0.485 if ch == 0 else (0.456 if ch == 1 else 0.406)
-        std = 0.229 if ch == 0 else (0.224 if ch == 1 else 0.225)
-        y = tl.div_rn(x - mean, std)
-        tl.store(Y + (b * 544 * 960 + i) * 3 + ch, y, h < 544)
+@lru_cache(maxsize=1)
+def _load_triton_normalize():
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def _normalize_rgb(
+        X,
+        Y,
+        SB: tl.constexpr,
+        SC: tl.constexpr,
+        SH: tl.constexpr,
+        SW: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
+        i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        b = tl.program_id(1)
+        h, w = i // 960, i % 960
+        for ch in tl.static_range(3):
+            x = tl.load(X + b * SB + ch * SC + h * SH + w * SW, h < 544, 0).to(tl.float32)
+            mean = 0.485 if ch == 0 else (0.456 if ch == 1 else 0.406)
+            std = 0.229 if ch == 0 else (0.224 if ch == 1 else 0.225)
+            y = tl.div_rn(x - mean, std)
+            tl.store(Y + (b * 544 * 960 + i) * 3 + ch, y, h < 544)
+
+    return triton, _normalize_rgb
 
 
 class _Plan:
     def __init__(self, path, device):
+        import tensorrt as trt
+
         self.device = torch.empty(0, device=device).device
         if self.device.type != "cuda":
             raise ValueError("TensorRT stages require a CUDA device")
@@ -155,6 +161,7 @@ class NativeBackbone(nn.Module):
             raise ValueError(
                 f"Expected FP16 RGB [{self.batch},3,544,960] on {self.plan.device}"
             )
+        triton, _normalize_rgb = _load_triton_normalize()
         normalized = rgb.new_empty((self.batch, 544, 960, 3))
         with torch.cuda.device(rgb.device):
             _normalize_rgb[(triton.cdiv(544 * 960, 256), self.batch)](
@@ -164,14 +171,32 @@ class NativeBackbone(nn.Module):
 
 
 class NativeUpsampler(nn.Module):
-    def __init__(self, *, directory=ROOT, device="cuda"):
+    def __init__(self, *, directory=ROOT, device="cuda", weights=None):
         super().__init__()
+        if motion_sm89_enabled():
+            try:
+                self._sm89 = PhaseCMaskUpsampler(weights=weights, device=device)
+                self.device = self._sm89.device
+                self.plan = None
+                self.in_channels = 130
+                self.hwc8_io = False
+                self.zero_trt = True
+                return
+            except (RuntimeError, ValueError, OSError) as exc:
+                if directory is None:
+                    raise
+                warnings.warn(
+                    f"GMFSS SM89 PhaseCMaskUpsampler unavailable, falling back to TRT plan: {exc}"
+                )
+        self._sm89 = None
+        self.zero_trt = False
         root = Path(directory)
         hwc8_plan = root / "mask_native_hwc8_1920x1088.plan"
         legacy_plan = root / "mask.plan"
         if hwc8_plan.is_file():
             try:
                 self.plan = _Plan(hwc8_plan, device)
+                self.device = self.plan.device
                 self.in_channels = 136
                 self.hwc8_io = True
                 return
@@ -182,12 +207,15 @@ class NativeUpsampler(nn.Module):
                     f"GMFSS failed to load {hwc8_plan.name}, falling back to {legacy_plan.name}: {exc}"
                 )
         self.plan = _Plan(legacy_plan, device)
+        self.device = self.plan.device
         self.in_channels = 130
         self.hwc8_io = False
 
     @torch.inference_mode()
     def forward(self, packed):
         """Return the learned mask logits [2,144,136,240]."""
+        if self._sm89 is not None:
+            return self._sm89.forward(packed)
         if self.hwc8_io:
             if packed.shape == (2, 136, 136, 240):
                 return self.plan(packed)["mask"]
@@ -207,8 +235,17 @@ class NativeUpsampler(nn.Module):
         return self.plan(packed.permute(0, 2, 3, 1))["mask"].permute(0, 3, 1, 2)
 
     @torch.inference_mode()
+    def upsample_direct(self, flow, source):
+        """Zero-concat quarter-scale flow + BHWC feature -> full-resolution FP16 flow."""
+        if self._sm89 is not None:
+            return self._sm89.upsample_direct(flow, source)
+        return self.upsample(flow, source)
+
+    @torch.inference_mode()
     def upsample(self, flow, feature):
         """Convert FP32 quarter-scale flow and 128-D FP16 features to full-resolution flow."""
+        if self._sm89 is not None:
+            return self._sm89.upsample(flow, feature)
         if (
             flow.shape != (2, 2, 136, 240)
             or flow.dtype != torch.float32
@@ -223,6 +260,8 @@ class NativeUpsampler(nn.Module):
             or feature.device != flow.device
         ):
             raise ValueError("Expected 128-channel FP16 CUDA features at 136x240")
+        from .flow_kernels import convex
+
         if self.hwc8_io:
             packed_nhwc = torch.zeros(
                 (2, 136, 240, 136), device=flow.device, dtype=torch.float16

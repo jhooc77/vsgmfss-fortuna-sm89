@@ -8,7 +8,13 @@ from .FeatureNet import FeatureNet
 from .gmflow.gmflow import GMFlow
 from .IFNet_HDv3 import IFNet
 from .MetricNet import MetricNet
-from .softsplat import softsplat as warp
+
+
+def warp(tenIn, tenFlow, tenMetric, strMode='soft'):
+    from .softsplat import softsplat
+
+    return softsplat(tenIn, tenFlow, tenMetric, strMode=strMode)
+
 
 torch.fx.wrap('warp')
 
@@ -21,15 +27,25 @@ class GMFSS(nn.Module):
         else:
             from .FusionNet_u import GridNet
             self.ifnet = IFNet(ensemble)
-            self.ifnet.load_state_dict(torch.load(os.path.join(model_dir, 'rife.pkl'), map_location='cpu'))
+            self.ifnet.load_state_dict(
+                torch.load(os.path.join(model_dir, 'rife.pkl'), map_location='cpu', weights_only=True)
+            )
         self.flownet = GMFlow()
         self.metricnet = MetricNet()
         self.feat_ext = FeatureNet()
         self.fusionnet = GridNet()
-        self.flownet.load_state_dict(torch.load(os.path.join(model_dir, 'flownet.pkl'), map_location='cpu'))
-        self.metricnet.load_state_dict(torch.load(os.path.join(model_dir, f'metric_{model_type}.pkl'), map_location='cpu'))
-        self.feat_ext.load_state_dict(torch.load(os.path.join(model_dir, f'feat_{model_type}.pkl'), map_location='cpu'))
-        self.fusionnet.load_state_dict(torch.load(os.path.join(model_dir, f'fusionnet_{model_type}.pkl'), map_location='cpu'))
+        self.flownet.load_state_dict(
+            torch.load(os.path.join(model_dir, 'flownet.pkl'), map_location='cpu', weights_only=True)
+        )
+        self.metricnet.load_state_dict(
+            torch.load(os.path.join(model_dir, f'metric_{model_type}.pkl'), map_location='cpu', weights_only=True)
+        )
+        self.feat_ext.load_state_dict(
+            torch.load(os.path.join(model_dir, f'feat_{model_type}.pkl'), map_location='cpu', weights_only=True)
+        )
+        self.fusionnet.load_state_dict(
+            torch.load(os.path.join(model_dir, f'fusionnet_{model_type}.pkl'), map_location='cpu', weights_only=True)
+        )
         self.model_type = model_type
         self.scale = scale
 

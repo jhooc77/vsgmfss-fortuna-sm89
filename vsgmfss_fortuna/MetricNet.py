@@ -12,16 +12,24 @@ backwarp_tenGrid = {}
 
 
 def backwarp(tenIn, tenflow):
-    if str(tenflow.shape) not in backwarp_tenGrid:
-        tenHor = torch.linspace(start=-1.0, end=1.0, steps=tenflow.shape[3], dtype=tenflow.dtype, device=tenflow.device).view(1, 1, 1, -1).repeat(1, 1, tenflow.shape[2], 1)
-        tenVer = torch.linspace(start=-1.0, end=1.0, steps=tenflow.shape[2], dtype=tenflow.dtype, device=tenflow.device).view(1, 1, -1, 1).repeat(1, 1, 1, tenflow.shape[3])
-
-        backwarp_tenGrid[str(tenflow.shape)] = torch.cat([tenHor, tenVer], 1)
-    # end
+    # Create coordinate grid directly on tenflow.device/dtype (zero CPU creation,
+    # zero cross-device / cross-stream cache aliasing).
+    h, w = int(tenflow.shape[2]), int(tenflow.shape[3])
+    tenHor = (
+        torch.linspace(start=-1.0, end=1.0, steps=w, dtype=tenflow.dtype, device=tenflow.device)
+        .view(1, 1, 1, w)
+        .expand(1, 1, h, w)
+    )
+    tenVer = (
+        torch.linspace(start=-1.0, end=1.0, steps=h, dtype=tenflow.dtype, device=tenflow.device)
+        .view(1, 1, h, 1)
+        .expand(1, 1, h, w)
+    )
+    grid_base = torch.cat([tenHor, tenVer], 1)
 
     tenflow = torch.cat([tenflow[:, 0:1, :, :] / ((tenIn.shape[3] - 1.0) / 2.0), tenflow[:, 1:2, :, :] / ((tenIn.shape[2] - 1.0) / 2.0)], 1)
 
-    return torch.nn.functional.grid_sample(input=tenIn, grid=(backwarp_tenGrid[str(tenflow.shape)] + tenflow).permute(0, 2, 3, 1), mode='bilinear', padding_mode='zeros', align_corners=True)
+    return torch.nn.functional.grid_sample(input=tenIn, grid=(grid_base + tenflow).permute(0, 2, 3, 1), mode='bilinear', padding_mode='zeros', align_corners=True)
 
 
 class MetricNet(nn.Module):

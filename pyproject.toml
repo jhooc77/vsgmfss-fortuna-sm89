@@ -4,18 +4,15 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vsgmfss-fortuna-sm89"
-version = "2.0.0"
-description = "Lossless 1080p 2x real-time GMFSS Base VapourSynth engine for Ada Lovelace (SM89) via custom CUDA kernels and TensorRT IPluginV3"
+version = "3.0.0"
+description = "Pure SM89 CUDA real-time GMFSS Base VapourSynth engine for Ada Lovelace (Zero TensorRT, Zero Triton, multi-factor 2x/3x/4x & arbitrary FPS)"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.10"
-keywords = ["vapoursynth", "gmfss", "frame-interpolation", "cuda", "tensorrt", "sm89", "anime"]
+keywords = ["vapoursynth", "gmfss", "frame-interpolation", "cuda", "sm89", "ada-lovelace", "anime"]
 dependencies = [
     "numpy>=1.24",
-    "onnx>=1.15",
-    "tensorrt>=10.0",
     "torch>=2.4",
-    "triton-windows>=3.0; sys_platform == 'win32'",
     "vapoursynth>=65",
 ]
 

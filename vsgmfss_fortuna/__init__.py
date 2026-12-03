@@ -6,14 +6,9 @@ from fractions import Fraction
 from threading import Lock
 
 import numpy as np
-import tensorrt
 import torch
 import torch.nn.functional as F
 import vapoursynth as vs
-from torch.nn import InstanceNorm2d
-
-from .gmflow.transformer import FeatureTransformer
-from .GMFSS import GMFSS
 
 __version__ = "1.0.0"
 
@@ -119,6 +114,8 @@ def gmfss_fortuna(
 
     model_type = "base" if model == 0 else "union"
 
+    from .GMFSS import GMFSS
+
     module = GMFSS(model_dir, model_type, scale, ensemble)
     module.eval().to(device, memory_format=torch.channels_last)
     if fp16:
@@ -129,9 +126,13 @@ def gmfss_fortuna(
     ph = math.ceil(clip.height / tmp) * tmp
 
     if trt:
+        import tensorrt
+        from torch.nn import InstanceNorm2d
         from torch_tensorrt.fx import LowerSetting
         from torch_tensorrt.fx.lower import Lowerer
         from torch_tensorrt.fx.utils import LowerPrecision
+
+        from .gmflow.transformer import FeatureTransformer
 
         device_name = torch.cuda.get_device_name(device)
         trt_version = tensorrt.__version__
@@ -152,30 +153,26 @@ def gmfss_fortuna(
             ),
         )
 
-        if not os.path.isfile(trt_engine_path):
-            lower_setting = LowerSetting(
-                lower_precision=LowerPrecision.FP16 if fp16 else LowerPrecision.FP32,
-                min_acc_module_size=1,
-                leaf_module_list={FeatureTransformer, InstanceNorm2d},
-                max_workspace_size=trt_max_workspace_size,
-                dynamic_batch=False,
-                tactic_sources=1 << int(tensorrt.TacticSource.EDGE_MASK_CONVOLUTIONS)
-                | 1 << int(tensorrt.TacticSource.JIT_CONVOLUTIONS),
-            )
-            lowerer = Lowerer.create(lower_setting=lower_setting)
-            module = lowerer(
-                module,
-                [
-                    torch.zeros((1, 3, ph, pw), dtype=dtype, device=device).to(memory_format=torch.channels_last),
-                    torch.zeros((1, 3, ph, pw), dtype=dtype, device=device).to(memory_format=torch.channels_last),
-                    torch.zeros((1,), dtype=dtype, device=device),
-                ],
-            )
-            torch.save(module, trt_engine_path)
-
-        del module
+        lower_setting = LowerSetting(
+            lower_precision=LowerPrecision.FP16 if fp16 else LowerPrecision.FP32,
+            min_acc_module_size=1,
+            leaf_module_list={FeatureTransformer, InstanceNorm2d},
+            max_workspace_size=trt_max_workspace_size,
+            dynamic_batch=False,
+            tactic_sources=1 << int(tensorrt.TacticSource.EDGE_MASK_CONVOLUTIONS)
+            | 1 << int(tensorrt.TacticSource.JIT_CONVOLUTIONS),
+        )
+        sample_inputs = [
+            torch.zeros((1, 3, ph, pw), dtype=dtype, device=device).to(memory_format=torch.channels_last),
+            torch.zeros((1, 3, ph, pw), dtype=dtype, device=device).to(memory_format=torch.channels_last),
+            torch.zeros((1,), dtype=dtype, device=device),
+        ]
+        # Avoid unrestricted pickle deserialization (`torch.load` without `weights_only=True`)
+        # of cached legacy `torch_tensorrt.fx` engine objects; lower directly in memory.
+        base_module = module
+        module = [Lowerer.create(lower_setting=lower_setting)(base_module, sample_inputs) for _ in range(num_streams)]
+        del base_module
         torch.cuda.empty_cache()
-        module = [torch.load(trt_engine_path) for _ in range(num_streams)]
 
     if fps_num is not None and fps_den is not None:
         factor = Fraction(fps_num, fps_den) / clip.fps

@@ -1,18 +1,14 @@
 """Full-resolution GMFlow with cached CNN endpoints and six dense blocks per scale."""
 
+from functools import lru_cache
 import warnings
 from pathlib import Path
 
 import torch
 import torch.nn.functional as F
-import triton
-import triton.language as tl
 
 from .full_flow import FullFlow
-from .flow_kernels import convex
-from .native_attention import NativeWindowAttention
 from .native_correlation import global_flow, local_flow
-from .native_block import feed_forward
 from .native_stages import NativeBackbone, NativeUpsampler
 
 try:
@@ -21,39 +17,82 @@ except ImportError:
     native_transform = None
 
 
-@triton.jit
-def _norm(
-    Message,
-    Source,
-    Weight,
-    Bias,
-    Out,
-    Order,
-    L: tl.constexpr,
-    EPS: tl.constexpr,
-    ADD: tl.constexpr,
-    REORDER: tl.constexpr,
-    ROWS: tl.constexpr,
-):
-    row = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
-    channel = tl.arange(0, 128)
-    stream = tl.program_id(1)
-    source_row = tl.load(Order + row, row < L, 0) if REORDER else row
-    address = (stream * L + source_row[:, None]) * 128 + channel[None, :]
-    x = tl.load(Message + address, row[:, None] < L, 0).to(tl.float32)
-    centered = x - (tl.sum(x, 1) / 128)[:, None]
-    variance = tl.sum(centered * centered, 1) / 128
-    norm = centered * tl.rsqrt(variance[:, None] + EPS)
-    value = (
-        norm * tl.load(Weight + channel)[None, :] + tl.load(Bias + channel)[None, :]
-    ).to(tl.float16)
-    if ADD:
-        value += tl.load(Source + address, row[:, None] < L, 0)
-    output_address = (stream * L + row[:, None]) * 128 + channel[None, :]
-    tl.store(Out + output_address, value, row[:, None] < L)
+@lru_cache(maxsize=1)
+def _load_triton_native_flow():
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def _norm(
+        Message,
+        Source,
+        Weight,
+        Bias,
+        Out,
+        Order,
+        L: tl.constexpr,
+        EPS: tl.constexpr,
+        ADD: tl.constexpr,
+        REORDER: tl.constexpr,
+        ROWS: tl.constexpr,
+    ):
+        row = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
+        channel = tl.arange(0, 128)
+        stream = tl.program_id(1)
+        source_row = tl.load(Order + row, row < L, 0) if REORDER else row
+        address = (stream * L + source_row[:, None]) * 128 + channel[None, :]
+        x = tl.load(Message + address, row[:, None] < L, 0).to(tl.float32)
+        centered = x - (tl.sum(x, 1) / 128)[:, None]
+        variance = tl.sum(centered * centered, 1) / 128
+        norm = centered * tl.rsqrt(variance[:, None] + EPS)
+        value = (
+            norm * tl.load(Weight + channel)[None, :] + tl.load(Bias + channel)[None, :]
+        ).to(tl.float16)
+        if ADD:
+            value += tl.load(Source + address, row[:, None] < L, 0)
+        output_address = (stream * L + row[:, None]) * 128 + channel[None, :]
+        tl.store(Out + output_address, value, row[:, None] < L)
+
+    @triton.jit
+    def _pack(
+        F,
+        WinPos,
+        Map,
+        Y,
+        C: tl.constexpr,
+        W: tl.constexpr,
+        L: tl.constexpr,
+        WIN_LEN: tl.constexpr,
+        S0: tl.constexpr,
+        S1: tl.constexpr,
+        S2: tl.constexpr,
+        S3: tl.constexpr,
+        R: tl.constexpr,
+    ):
+        i = tl.program_id(0) * R + tl.arange(0, R)
+        b = tl.program_id(1)
+        c = tl.arange(0, C)
+        valid = i < L
+        ras = tl.load(Map + i, valid, 0)
+        h = ras // W
+        w = ras % W
+        x = tl.load(
+            F + b * S0 + c[None, :] * S1 + h[:, None] * S2 + w[:, None] * S3,
+            valid[:, None],
+            0,
+        )
+        pos = tl.load(
+            WinPos + (i % WIN_LEN)[:, None] * C + c[None, :],
+            valid[:, None],
+            0,
+        )
+        tl.store(Y + (b * L + i[:, None]) * C + c[None, :], x + pos, valid[:, None])
+
+    return triton, _norm, _pack
 
 
 def normalize(message, source, norm, *, add=True, order=None):
+    triton, _norm, _ = _load_triton_native_flow()
     batch, length, _ = source.shape
     out = torch.empty_like(source)
     _norm[(triton.cdiv(length, 8), batch)](
@@ -73,43 +112,8 @@ def normalize(message, source, norm, *, add=True, order=None):
     return out
 
 
-@triton.jit
-def _pack(
-    F,
-    WinPos,
-    Map,
-    Y,
-    C: tl.constexpr,
-    W: tl.constexpr,
-    L: tl.constexpr,
-    WIN_LEN: tl.constexpr,
-    S0: tl.constexpr,
-    S1: tl.constexpr,
-    S2: tl.constexpr,
-    S3: tl.constexpr,
-    R: tl.constexpr,
-):
-    i = tl.program_id(0) * R + tl.arange(0, R)
-    b = tl.program_id(1)
-    c = tl.arange(0, C)
-    valid = i < L
-    ras = tl.load(Map + i, valid, 0)
-    h = ras // W
-    w = ras % W
-    x = tl.load(
-        F + b * S0 + c[None, :] * S1 + h[:, None] * S2 + w[:, None] * S3,
-        valid[:, None],
-        0,
-    )
-    pos = tl.load(
-        WinPos + (i % WIN_LEN)[:, None] * C + c[None, :],
-        valid[:, None],
-        0,
-    )
-    tl.store(Y + (b * L + i[:, None]) * C + c[None, :], x + pos, valid[:, None])
-
-
 def pack_windows(features, layout, rows=16):
+    triton, _, _pack = _load_triton_native_flow()
     b, c, h, w = features.shape
     l = h * w
     y = features.new_empty((b, l, c))
@@ -132,7 +136,8 @@ def pack_windows(features, layout, rows=16):
 class NativeFlow(FullFlow):
     def __init__(self, directory, device, *, encoder_plan=None, backbone=None):
         super().__init__(device=device)
-        self.attention = NativeWindowAttention(device)
+        self._attention_device = device
+        self._lazy_attention = None
         self.use_fused_projections = (
             native_transform is not None
             and torch.cuda.get_device_capability(device) == (8, 9)
@@ -185,6 +190,18 @@ class NativeFlow(FullFlow):
             mlp.register_buffer(
                 "contraction", mlp[2].weight.T.contiguous(), persistent=False
             )
+
+    @property
+    def attention(self):
+        if self._lazy_attention is None:
+            from .native_attention import NativeWindowAttention
+
+            self._lazy_attention = NativeWindowAttention(self._attention_device)
+        return self._lazy_attention
+
+    @attention.setter
+    def attention(self, value):
+        self._lazy_attention = value
 
     def encode(self, image):
         return self.model.backbone.encode(image)
@@ -265,6 +282,8 @@ class NativeFlow(FullFlow):
                     updated, attention, ca, destination
                 )
             else:
+                from .native_block import feed_forward
+
                 x = feed_forward(updated, ca.merge(attention), ca, destination)
         return x.reshape(batch, layout.h, layout.w, 128)
 
@@ -306,6 +325,8 @@ class NativeFlow(FullFlow):
         return self.refine_flow(source, target, flow)
 
     def refine_flow(self, source, target, flow):
+        from .flow_kernels import convex
+
         prop = self.model.feature_flow_attn
         flow = flow + local_flow(source, target)
         flow = local_flow(prop.q_proj(source), prop.k_proj(source), flow)

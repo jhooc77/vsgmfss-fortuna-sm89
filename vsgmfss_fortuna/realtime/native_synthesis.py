@@ -1,16 +1,70 @@
-"""Native GMFSS Base synthesis with direct projection into GridNet input layouts."""
+"""Native GMFSS Base synthesis with Phase C Zero-TRT Winograd L2-Banded GridNet.
 
+Architecture:
+- `run_shared(a, b) -> (motion, m0, m1)`: executes GMFlow Motion + MetricNet ONCE
+  per source pair (completely `t`-independent).
+- `synthesize_at(a, b, shared, t=0.5, *, dest=None, bits=None, kernel="lanczos", d_t=None)`:
+  executes per-`t` projection scales + Banded Destination-Pull Projection + Zero-TRT
+  Winograd L2-Banded `PhaseCGridNetEngine` + chained Tail writing directly into a
+  validated mapped pinned-host or CUDA YUV420P8/P10 buffer (or returning pre-tail/RGB).
+- Zero top-level TensorRT/Triton imports; legacy TRT engines are lazy-imported only if
+  Phase C SM89 DLLs are unavailable.
+"""
+
+from __future__ import annotations
+
+from collections import deque
 import ctypes
-import json
-import warnings
 from functools import lru_cache
+import json
+import math
 from pathlib import Path
-
-from .build import engine_file
+from threading import Lock
+from typing import Optional
+import warnings
+import weakref
 
 import torch
-from vsgmfss_fortuna.realtime.faithful import LearnedMidpoint
-from vsgmfss_fortuna.realtime.model import linear
+
+from .color import NATIVE_PHASE16, NATIVE_RGB, NativeEndpoints
+from .faithful import LearnedMidpoint, cast_fp16_checked, linear, resolve_checkpoint
+from .native_geometry import (
+    projection_levels,
+    resize_endpoints,
+    resize_endpoints_phase16,
+)
+
+_YUV_1080P_LEN = 1080 * 1920 * 3 // 2
+_MAPPED_PTR_CACHE: dict[tuple[int, int], tuple[int, weakref.ref]] = {}
+_MAPPED_PTR_LOCK = Lock()
+_INFLIGHT_MAPPED_DESTS: deque[tuple[torch.cuda.Event, torch.Tensor]] = deque()
+
+
+def _retain_mapped_dest(dest: torch.Tensor, device: torch.device) -> None:
+    """Keep a mapped pinned-host `dest` strongly alive until its GPU write event completes."""
+    if not (isinstance(dest, torch.Tensor) and not dest.is_cuda and dest.is_pinned()):
+        return
+    with torch.cuda.device(device):
+        if torch.cuda.is_current_stream_capturing():
+            return
+        ev = torch.cuda.Event(blocking=False)
+        ev.record(torch.cuda.current_stream(device))
+    with _MAPPED_PTR_LOCK:
+        while _INFLIGHT_MAPPED_DESTS and _INFLIGHT_MAPPED_DESTS[0][0].query():
+            _INFLIGHT_MAPPED_DESTS.popleft()
+        _INFLIGHT_MAPPED_DESTS.append((ev, dest))
+
+
+def prune_inflight_mapped_dests(*, synchronize: bool = False) -> None:
+    """Prune (or optionally synchronize & release) retained direct-call mapped pinned destinations."""
+    with _MAPPED_PTR_LOCK:
+        if synchronize:
+            while _INFLIGHT_MAPPED_DESTS:
+                ev, _buf = _INFLIGHT_MAPPED_DESTS.popleft()
+                ev.synchronize()
+        else:
+            while _INFLIGHT_MAPPED_DESTS and _INFLIGHT_MAPPED_DESTS[0][0].query():
+                _INFLIGHT_MAPPED_DESTS.popleft()
 
 
 @lru_cache(maxsize=1)
@@ -50,6 +104,84 @@ def _head_library(interleaved=False):
         )
         lib.project_head_wide.restype = integer
     return lib
+
+
+def resolve_mapped_host_ptr(tensor: torch.Tensor, device: torch.device) -> int:
+    """Resolve and verify a pinned host tensor's CUDA device-accessible pointer (weakref-guarded)."""
+    if not isinstance(tensor, torch.Tensor) or tensor.is_cuda or not tensor.is_pinned():
+        raise ValueError("Expected a pinned CPU torch.Tensor for mapped host pointer resolution")
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    host_ptr = int(tensor.data_ptr())
+    key = (dev_idx, host_ptr)
+    with _MAPPED_PTR_LOCK:
+        entry = _MAPPED_PTR_CACHE.get(key)
+        if entry is not None and entry[1]() is tensor:
+            return entry[0]
+
+    from .phaseB_tail_yuv import _library as _tail_lib
+
+    out_ptr = ctypes.c_void_p(0)
+    with torch.cuda.device(device):
+        rc = _tail_lib().tail_yuv_resolve_host_ptr(
+            ctypes.c_void_p(host_ptr), ctypes.byref(out_ptr)
+        )
+    if rc != 0 or not out_ptr.value:
+        raise ValueError(
+            f"Pinned host buffer 0x{host_ptr:x} could not be mapped to CUDA device {device} (CUDA error {rc})"
+        )
+    dev_ptr = int(out_ptr.value)
+    with _MAPPED_PTR_LOCK:
+        _MAPPED_PTR_CACHE[key] = (dev_ptr, weakref.ref(tensor))
+    return dev_ptr
+
+
+def validate_yuv_output_buffer(
+    dest: torch.Tensor,
+    bits: int,
+    device: torch.device,
+    *,
+    verify_mapped: bool = True,
+) -> tuple[bool, int]:
+    """Validate a 1080p YUV420P8/P10 output tensor (CUDA or mapped pinned host).
+
+    Returns `(is_pinned_host, dev_ptr)`. Rejects wrong type, shape, dtype, contiguity,
+    alignment (<16B), wrong CUDA device, or non-pinned/unmappable host memory.
+    """
+    if bits not in (8, 10):
+        raise ValueError(f"Expected 8- or 10-bit YUV output, got bits={bits!r}")
+    if not isinstance(dest, torch.Tensor):
+        raise ValueError(f"Expected torch.Tensor output buffer, got {type(dest).__name__}")
+    expected_dtype = torch.uint8 if bits == 8 else torch.uint16
+    if dest.ndim != 1 or dest.shape != (_YUV_1080P_LEN,):
+        raise ValueError(
+            f"Expected 1D YUV output buffer of shape ({_YUV_1080P_LEN},), got {tuple(dest.shape)}"
+        )
+    if dest.dtype != expected_dtype:
+        raise ValueError(
+            f"Expected YUV output dtype {expected_dtype} for {bits}-bit, got {dest.dtype}"
+        )
+    if not dest.is_contiguous():
+        raise ValueError("Expected contiguous 1D YUV output buffer")
+    ptr = int(dest.data_ptr())
+    if ptr % 16 != 0:
+        raise ValueError(
+            f"Expected 16-byte aligned YUV destination buffer, got 0x{ptr:x}"
+        )
+    if dest.is_cuda:
+        dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+        if dest.device.index != dev_idx:
+            raise ValueError(
+                f"Output buffer CUDA device mismatch: expected cuda:{dev_idx}, got {dest.device}"
+            )
+        return False, ptr
+    if dest.device.type == "cpu" and dest.is_pinned():
+        if verify_mapped and Path(__file__).with_name("tail_yuv_fused.dll").is_file():
+            dev_ptr = resolve_mapped_host_ptr(dest, device)
+            return True, dev_ptr
+        return True, ptr
+    raise ValueError(
+        "Output buffer must reside on matching CUDA device or in pinned host memory"
+    )
 
 
 def scratch(tensor):
@@ -241,15 +373,6 @@ def _project_level(
     return out
 
 
-from .color import NATIVE_PHASE16, NATIVE_RGB, NativeEndpoints
-from .native_metric import NativeMetric
-from .native_geometry import (
-    projection_levels,
-    resize_endpoints,
-    resize_endpoints_phase16,
-)
-
-
 def _pack_phase16_fallback(full):
     x = full.view(1, 3, 544, 2, 960, 2).permute(0, 2, 4, 3, 5, 1)
     out = torch.zeros((1, 544, 960, 4, 4), device=full.device, dtype=torch.float16)
@@ -257,156 +380,246 @@ def _pack_phase16_fallback(full):
     return out.reshape(1, 544, 960, 16).permute(0, 3, 1, 2)
 
 
+def _motion_is_zero_trt(motion_engine) -> bool:
+    """Detect whether `motion_engine` uses Zero-TRT SM89 backbone & upsampler."""
+    explicit = getattr(motion_engine, "uses_zero_trt", None)
+    if explicit is not None:
+        return bool(explicit)
+    inner = getattr(motion_engine, "model", None)
+    if inner is None:
+        return False
+    backbone = getattr(inner, "backbone", None)
+    upsampler = getattr(inner, "upsampler", None)
+    if backbone is None or upsampler is None:
+        return False
+    # Reject any TensorRT engine/context/plan wrapper on backbone or upsampler.
+    for comp in (backbone, upsampler):
+        if getattr(comp, "engine", None) is not None or getattr(comp, "context", None) is not None:
+            return False
+        if getattr(comp, "plan", None) is not None:
+            return False
+    if hasattr(upsampler, "zero_trt") and not bool(upsampler.zero_trt):
+        return False
+    return True
+
+
 class NativeMidpoint(LearnedMidpoint):
     input_dtype = torch.float32
-    # The native YUV adapter consumes the padded GridNet tensor directly.
+    # The native YUV adapter consumes the padded GridNet tensor directly (or Phase C writes YUV directly).
     raw_grid_output = False
 
-    def __init__(self, motion_engine, *, tuned=False):
+    def __init__(
+        self,
+        motion_engine,
+        *,
+        tuned=False,
+        checkpoints: Optional[dict[str, Path]] = None,
+        strict_phaseC: bool = False,
+    ):
+        size = (1088, 1920)
+        dev = torch.device("cuda", torch.cuda.current_device())
+        root = Path(__file__).resolve().parent
+        self._checkpoints = dict(checkpoints) if checkpoints is not None else {}
+
+        def _ckpt(name: str) -> Path:
+            path = self._checkpoints.get(name)
+            return path if path is not None else resolve_checkpoint(name)
+
         stage = "fusion_native_fold"
         self.head_slopes = (None, None, None)
-        plan = engine_file("fusion_native_heads", (1088, 1920))
-        metadata = plan.with_suffix(".json")
-        if (
-            plan.is_file()
-            and metadata.is_file()
-            and Path(__file__).with_name("native_projection_heads.dll").is_file()
-        ):
-            slopes = json.loads(metadata.read_text(encoding="utf8"))
-            self.head_slopes = tuple(float(slopes[f"input{i}"]) for i in range(1, 4))
-            stage = "fusion_native_heads"
-        size = (1088, 1920)
         self.cache_first_block = getattr(
             motion_engine, "use_fused_projections", False
         ) and hasattr(motion_engine, "first_state")
-        feature_engine = fusion_engine = None
-        feature_candidates = (
-            ("feature_native_phase16", "feature_native_interleaved")
-            if tuned
-            else ("feature_native_interleaved",)
-        )
-        fusion_candidates = (
-            (
-                "fusion_phaseB",
-                "fusion_phaseB_s2",
-                "fusion_phaseB_s5_notail",
-                "fusion_native_phaseA",
-                "fusion_native_kernel",
-                "fusion_native_interleaved",
-            )
-            if tuned
-            else ("fusion_native_interleaved",)
-        )
-        has_tail_dll = Path(__file__).with_name("tail_yuv_fused.dll").is_file()
-        if tuned and Path(__file__).with_name("gridnet_up_plugin.dll").is_file():
-            try:
-                from .phaseB_fusion_up import load_gridnet_up_plugin
+        has_tail_dll = (root / "tail_yuv_fused.dll").is_file()
 
-                load_gridnet_up_plugin()
-            except (ImportError, RuntimeError, ValueError, OSError) as exc:
-                warnings.warn(f"GMFSS Phase B S2 plugin registration skipped: {exc}")
-        if (
-            self.cache_first_block
-            and stage == "fusion_native_heads"
-            and Path(__file__).with_name("native_projection_interleaved.dll").is_file()
-        ):
-            from .native_layout import InterleavedEngine
-
-            def _probe_tail_yuv(dev):
-                from .. import model_dir
-                from .phaseB_tail_yuv import _ensure_configured, _library, load_tail_weights
-
-                _library()
-                _ensure_configured(dev)
-                load_tail_weights(Path(model_dir) / "fusionnet_base.pkl", dev)
-
-            def _load_interleaved(candidates, *, require_tail_dll=False):
-                present = [c for c in candidates if engine_file(c, size).is_file()]
-                dev = torch.device("cuda", torch.cuda.current_device())
-                for idx, cand in enumerate(present):
-                    try:
-                        eng = InterleavedEngine(cand, size)
-                        if (
-                            require_tail_dll
-                            and len(eng.outs) == 1
-                            and eng.outs[0][1] == (1, 64, 544, 960)
-                        ):
-                            if eng.outs[0][2] != torch.channels_last:
-                                raise ValueError(
-                                    f"{cand} outputs (1,64,544,960) in non-HWC8 format ({eng.outs[0][2]})"
-                                )
-                            if not has_tail_dll:
-                                raise RuntimeError(
-                                    f"{cand} outputs pre-tail features but tail_yuv_fused.dll is missing"
-                                )
-                            _probe_tail_yuv(dev)
-                        return eng
-                    except (ImportError, RuntimeError, ValueError, OSError, AttributeError) as exc:
-                        nxt = (
-                            engine_file(present[idx + 1], size).name
-                            if idx + 1 < len(present)
-                            else "planar fallback"
-                        )
-                        warnings.warn(
-                            f"GMFSS failed to load {engine_file(cand, size).name}, "
-                            f"falling back to {nxt}: {exc}"
-                        )
-                return None
-
-            fe = None
-            if tuned and Path(__file__).with_name("feature_l2_engine.dll").is_file():
-                try:
-                    from .. import model_dir
-                    from .phaseB_feature import PhaseBFeatureEngine
-
-                    fe = PhaseBFeatureEngine(
-                        weights_path=Path(model_dir) / "feat_base.pkl",
-                        device=torch.cuda.current_device(),
-                    )
-                except (RuntimeError, ValueError, OSError) as exc:
-                    warnings.warn(
-                        f"GMFSS failed to load Phase B S3B PhaseBFeatureEngine, "
-                        f"falling back to TRT feature engine: {exc}"
-                    )
-                    fe = None
-            if fe is None:
-                fe = _load_interleaved(feature_candidates)
-            fu = _load_interleaved(fusion_candidates, require_tail_dll=True)
-            if fe is not None and fu is not None:
-                feature_engine, fusion_engine = fe, fu
+        feature_engine = None
+        fusion_engine = None
         metric = None
-        if tuned and Path(__file__).with_name("metric_l2_engine.dll").is_file():
+        self.uses_phaseC_gridnet = False
+
+        # ------------------------------------------------------------------
+        # 1. Phase C Zero-TRT SM89 Engines (ZERO .plan files, ZERO TensorRT)
+        # ------------------------------------------------------------------
+        if tuned and (root / "feature_l2_engine.dll").is_file():
             try:
-                from .. import model_dir
+                from .phaseB_feature import PhaseBFeatureEngine
+
+                feature_engine = PhaseBFeatureEngine(
+                    weights_path=_ckpt("feat_base.pkl"),
+                    device=dev,
+                )
+            except (RuntimeError, ValueError, OSError, FileNotFoundError) as exc:
+                if strict_phaseC:
+                    raise RuntimeError(
+                        f"GMFSS Phase C native initialization failed loading PhaseBFeatureEngine: {exc}"
+                    ) from exc
+                warnings.warn(
+                    f"GMFSS failed to load PhaseBFeatureEngine, falling back: {exc}"
+                )
+                feature_engine = None
+
+        if tuned and (root / "metric_l2_engine.dll").is_file():
+            try:
                 from .phaseB_metric import MetricL2Engine
 
                 metric = MetricL2Engine(
-                    weights_path=Path(model_dir) / "metric_base.pkl",
-                    device=torch.cuda.current_device(),
+                    weights_path=_ckpt("metric_base.pkl"),
+                    device=dev,
                 )
-            except (RuntimeError, ValueError, OSError) as exc:
+            except (RuntimeError, ValueError, OSError, FileNotFoundError) as exc:
+                if strict_phaseC:
+                    raise RuntimeError(
+                        f"GMFSS Phase C native initialization failed loading MetricL2Engine: {exc}"
+                    ) from exc
                 warnings.warn(
-                    f"GMFSS failed to load Phase B S1 MetricL2Engine, "
-                    f"falling back to TRT metric engine: {exc}"
+                    f"GMFSS failed to load MetricL2Engine, falling back: {exc}"
                 )
                 metric = None
+
+        if tuned and (root / "gridnet_l2_engine.dll").is_file():
+            try:
+                from .phaseC_gridnet import PhaseCGridNetEngine  # type: ignore[import-not-found]
+
+                fusion_engine = PhaseCGridNetEngine(
+                    weights_path=_ckpt("fusionnet_base.pkl"),
+                    device=dev,
+                )
+                self.uses_phaseC_gridnet = True
+            except (ImportError, RuntimeError, ValueError, OSError, FileNotFoundError) as exc:
+                if strict_phaseC:
+                    raise RuntimeError(
+                        f"GMFSS Phase C native initialization failed loading PhaseCGridNetEngine: {exc}"
+                    ) from exc
+                warnings.warn(
+                    f"GMFSS failed to load PhaseCGridNetEngine, falling back to TRT: {exc}"
+                )
+                fusion_engine = None
+                self.uses_phaseC_gridnet = False
+
+        if strict_phaseC and (feature_engine is None or metric is None or fusion_engine is None):
+            raise RuntimeError(
+                "GMFSS Phase C strict initialization failed: one or more native SM89 engines unavailable"
+            )
+
+        # ------------------------------------------------------------------
+        # 2. Legacy Phase B / Phase A TRT fallback (only if Phase C DLLs missing)
+        # ------------------------------------------------------------------
+        if fusion_engine is None or feature_engine is None:
+            from .build import engine_file
+
+            plan = engine_file("fusion_native_heads", size)
+            metadata = plan.with_suffix(".json")
+            if (
+                plan.is_file()
+                and metadata.is_file()
+                and (root / "native_projection_heads.dll").is_file()
+            ):
+                slopes = json.loads(metadata.read_text(encoding="utf8"))
+                self.head_slopes = tuple(float(slopes[f"input{i}"]) for i in range(1, 4))
+                stage = "fusion_native_heads"
+
+            feature_candidates = (
+                ("feature_native_phase16", "feature_native_interleaved")
+                if tuned
+                else ("feature_native_interleaved",)
+            )
+            fusion_candidates = (
+                (
+                    "fusion_phaseB",
+                    "fusion_phaseB_s2",
+                    "fusion_phaseB_s5_notail",
+                    "fusion_native_phaseA",
+                    "fusion_native_kernel",
+                    "fusion_native_interleaved",
+                )
+                if tuned
+                else ("fusion_native_interleaved",)
+            )
+            if tuned and fusion_engine is None and (root / "gridnet_up_plugin.dll").is_file():
+                try:
+                    from .phaseB_fusion_up import load_gridnet_up_plugin
+
+                    load_gridnet_up_plugin()
+                except (ImportError, RuntimeError, ValueError, OSError) as exc:
+                    warnings.warn(f"GMFSS Phase B S2 plugin registration skipped: {exc}")
+
+            if (
+                self.cache_first_block
+                and (stage == "fusion_native_heads" or self.uses_phaseC_gridnet)
+                and (root / "native_projection_interleaved.dll").is_file()
+            ):
+                from .native_layout import InterleavedEngine
+
+                def _probe_tail_yuv(target_dev):
+                    from .phaseB_tail_yuv import _ensure_configured, _library as _tlib, load_tail_weights
+
+                    _tlib()
+                    _ensure_configured(target_dev)
+                    load_tail_weights(resolve_checkpoint("fusionnet_base.pkl"), target_dev)
+
+                def _load_interleaved(candidates, *, require_tail_dll=False):
+                    present = [c for c in candidates if engine_file(c, size).is_file()]
+                    for idx, cand in enumerate(present):
+                        try:
+                            eng = InterleavedEngine(cand, size)
+                            if (
+                                require_tail_dll
+                                and len(eng.outs) == 1
+                                and eng.outs[0][1] == (1, 64, 544, 960)
+                            ):
+                                if eng.outs[0][2] != torch.channels_last:
+                                    raise ValueError(
+                                        f"{cand} outputs (1,64,544,960) in non-HWC8 format ({eng.outs[0][2]})"
+                                    )
+                                if not has_tail_dll:
+                                    raise RuntimeError(
+                                        f"{cand} outputs pre-tail features but tail_yuv_fused.dll is missing"
+                                    )
+                                _probe_tail_yuv(dev)
+                            return eng
+                        except (ImportError, RuntimeError, ValueError, OSError, AttributeError) as exc:
+                            nxt = (
+                                engine_file(present[idx + 1], size).name
+                                if idx + 1 < len(present)
+                                else "planar fallback"
+                            )
+                            warnings.warn(
+                                f"GMFSS failed to load {engine_file(cand, size).name}, "
+                                f"falling back to {nxt}: {exc}"
+                            )
+                    return None
+
+                if feature_engine is None:
+                    feature_engine = _load_interleaved(feature_candidates)
+                if fusion_engine is None:
+                    fu = _load_interleaved(fusion_candidates, require_tail_dll=True)
+                    if feature_engine is not None and fu is not None:
+                        fusion_engine = fu
+                    else:
+                        feature_engine = None
+                        fusion_engine = None
+
         if metric is None:
+            from .native_metric import PLAN, NativeMetric
+
             if tuned:
-                from .tuned_metric_geometry import pack_metric
-                from .native_metric import PLAN
+                from .build import engine_file
+                from .tuned_metric_geometry import pack_metric as tuned_pack_metric
+
                 path = engine_file("metric_native_kernel", size)
                 if path.is_file():
                     try:
-                        metric = NativeMetric(path, packer=pack_metric)
+                        metric = NativeMetric(path, packer=tuned_pack_metric)
                     except (RuntimeError, ValueError, OSError) as exc:
                         warnings.warn(
                             f"GMFSS failed to load {path.name}, falling back to {Path(PLAN).name}: {exc}"
                         )
-                        metric = NativeMetric(PLAN, packer=pack_metric)
+                        metric = NativeMetric(PLAN, packer=tuned_pack_metric)
                 else:
-                    metric = NativeMetric(PLAN, packer=pack_metric)
+                    metric = NativeMetric(PLAN, packer=tuned_pack_metric)
             else:
                 metric = NativeMetric()
+
         super().__init__(
             size,
             (544, 960),
@@ -421,60 +634,109 @@ class NativeMidpoint(LearnedMidpoint):
         self.use_fused_geometry = self.metric.use_fused_geometry
         self.feature_phase16 = (
             feature_engine is not None
+            and getattr(feature_engine, "ins", None) is not None
             and feature_engine.ins[0][1] == (1, 16, 544, 960)
             and feature_engine.ins[0][2] == torch.channels_last
         )
         self.fusion_hwc8_image = (
-            fusion_engine is not None
-            and fusion_engine.ins[0][1] == (1, 16, 544, 960)
-            and fusion_engine.ins[0][2] == torch.channels_last
+            self.uses_phaseC_gridnet
+            or (
+                fusion_engine is not None
+                and getattr(fusion_engine, "ins", None) is not None
+                and fusion_engine.ins[0][1] == (1, 16, 544, 960)
+                and fusion_engine.ins[0][2] == torch.channels_last
+            )
         )
         self.fusion_tail_fused = (
-            fusion_engine is not None
-            and len(fusion_engine.outs) == 1
-            and fusion_engine.outs[0][1] == (1, 64, 544, 960)
-            and fusion_engine.outs[0][2] == torch.channels_last
-            and has_tail_dll
+            self.uses_phaseC_gridnet
+            or (
+                fusion_engine is not None
+                and getattr(fusion_engine, "outs", None) is not None
+                and len(fusion_engine.outs) == 1
+                and fusion_engine.outs[0][1] == (1, 64, 544, 960)
+                and fusion_engine.outs[0][2] == torch.channels_last
+                and has_tail_dll
+            )
+        )
+        self.uses_zero_trt = bool(
+            self.uses_phaseC_gridnet
+            and not hasattr(self.feature, "engine")
+            and not hasattr(self.metric, "cnn")
+            and _motion_is_zero_trt(self.flow)
+        )
+        if strict_phaseC and not self.uses_zero_trt:
+            raise RuntimeError(
+                "GMFSS Phase C strict initialization did not achieve Zero-TRT configuration"
+            )
+        self.supports_dynamic_dt = bool(
+            getattr(self.fusion, "supports_dynamic_dt", False)
+            if self.uses_phaseC_gridnet
+            else True
         )
         self._rgb_tail_weights = None
+        self._yuv_encoders: dict[tuple[int, str], object] = {}
         if self.use_fused_geometry:
             self.input_dtype = NATIVE_PHASE16 if self.feature_phase16 else NATIVE_RGB
 
+    def _resolve_ckpt(self, name: str) -> Path:
+        path = self._checkpoints.get(name)
+        return path if path is not None else resolve_checkpoint(name)
+
     def make_yuv_encoder(self, bits, kernel="lanczos"):
         """Return the YUV output encoder matching the active fusion engine output contract."""
+        key = (int(bits), str(kernel))
+        enc = self._yuv_encoders.get(key)
+        if enc is not None:
+            return enc
         if self.fusion_tail_fused:
-            from .. import model_dir
             from .phaseB_tail_yuv import FusedTailYUV
 
-            return FusedTailYUV(
+            enc = FusedTailYUV(
                 bits,
                 kernel,
                 device=self.geometry_device,
-                checkpoint_path=Path(model_dir) / "fusionnet_base.pkl",
+                checkpoint_path=self._resolve_ckpt("fusionnet_base.pkl"),
             )
-        from functools import partial
-        from .native_color import pack_native_yuv
+        else:
+            from functools import partial
+            from .native_color import pack_native_yuv
 
-        return partial(pack_native_yuv, bits=bits, kernel=kernel)
+            enc = partial(pack_native_yuv, bits=bits, kernel=kernel)
+        self._yuv_encoders[key] = enc
+        return enc
 
     def _run_rgb_tail_fallback(self, tail_feat):
         """Fallback PyTorch PixelShuffle tail for direct RGB callers (raw_grid_output=False)."""
         import torch.nn.functional as F
 
         if self._rgb_tail_weights is None:
-            from .. import model_dir
-
             sd = torch.load(
-                Path(model_dir) / "fusionnet_base.pkl",
+                self._resolve_ckpt("fusionnet_base.pkl"),
                 map_location="cpu",
                 weights_only=True,
             )
             dev = tail_feat.device
             self._rgb_tail_weights = (
-                sd["residual_model_tail.upsample.0.weight"].to(device=dev, dtype=torch.float16).contiguous(),
-                sd["residual_model_tail.upsample.0.bias"].to(device=dev, dtype=torch.float16).contiguous(),
-                sd["residual_model_tail.conv_last.weight"].to(device=dev, dtype=torch.float16).contiguous(),
-                sd["residual_model_tail.conv_last.bias"].to(device=dev, dtype=torch.float16).contiguous(),
+                cast_fp16_checked(
+                    sd["residual_model_tail.upsample.0.weight"],
+                    "residual_model_tail.upsample.0.weight",
+                    dev,
+                ).contiguous(),
+                cast_fp16_checked(
+                    sd["residual_model_tail.upsample.0.bias"],
+                    "residual_model_tail.upsample.0.bias",
+                    dev,
+                ).contiguous(),
+                cast_fp16_checked(
+                    sd["residual_model_tail.conv_last.weight"],
+                    "residual_model_tail.conv_last.weight",
+                    dev,
+                ).contiguous(),
+                cast_fp16_checked(
+                    sd["residual_model_tail.conv_last.bias"],
+                    "residual_model_tail.conv_last.bias",
+                    dev,
+                ).contiguous(),
             )
         up_w, up_b, last_w, last_b = self._rgb_tail_weights
         x = F.conv2d(tail_feat, up_w, up_b, padding=1)
@@ -519,7 +781,8 @@ class NativeMidpoint(LearnedMidpoint):
             )
         return endpoint
 
-    def __call__(self, a, b):
+    def run_shared(self, a, b):
+        """Execute t-independent Motion (GMFlow) + MetricNet ONCE per source pair."""
         if self.cache_first_block and len(a) == len(b) == 14:
             motion = self.flow.from_features((a[4], b[4]), (a[5], b[5]), (a[6:], b[6:]))
         elif self.cache_motion:
@@ -528,56 +791,234 @@ class NativeMidpoint(LearnedMidpoint):
             motion = self.flow(a[4], b[4])
         if isinstance(motion, (list, tuple)):
             motion = motion[0]
-        return self.synthesize(a, b, motion)
-
-    def synthesize(self, a, b, motion):
         if motion.shape != (2, 2, 544, 960):
             raise ValueError(
                 "native synthesis requires full bidirectional GMFlow at 544x960"
             )
         forward, backward = motion.chunk(2)
         m0, m1 = self.metric(a[0], b[0], forward, backward)
+        return (motion, m0, m1)
+
+    def synthesize_at(
+        self,
+        a,
+        b,
+        shared,
+        t: float = 0.5,
+        *,
+        dest: Optional[torch.Tensor] = None,
+        bits: Optional[int] = None,
+        kernel: str = "lanczos",
+        d_t: Optional[torch.Tensor] = None,
+    ):
+        """Synthesize an arbitrary timestep `t` from `run_shared()` outputs `(motion, m0, m1)`.
+
+        When `dest` is provided (contiguous 16B-aligned 1D CUDA or mapped pinned-host
+        YUV420P8/P10 buffer), runs Track 1's fused Banded Projection + Winograd GridNet
+        + chained Tail writing directly into `dest` and returns `dest`.
+        """
+        t_val = float(t)
+        if d_t is None and (not math.isfinite(t_val) or t_val < 0.0 or t_val > 1.0):
+            raise ValueError(f"Expected finite timestep t in [0, 1], got {t!r}")
+        if d_t is not None:
+            if (
+                not isinstance(d_t, torch.Tensor)
+                or not d_t.is_cuda
+                or d_t.device != self.geometry_device
+                or d_t.dtype != torch.float32
+                or d_t.numel() != 1
+            ):
+                raise ValueError(
+                    f"d_t must be a 1-element FP32 CUDA tensor on {self.geometry_device}"
+                )
+            with torch.cuda.device(self.geometry_device):
+                if not torch.cuda.is_current_stream_capturing():
+                    dt_scalar = float(d_t.detach().item())
+                    if not math.isfinite(dt_scalar) or dt_scalar < 0.0 or dt_scalar > 1.0:
+                        raise ValueError(
+                            f"Expected finite device timestep d_t in [0, 1], got {dt_scalar!r}"
+                        )
+
+        if not isinstance(shared, (tuple, list)) or len(shared) != 3:
+            raise ValueError("shared must be a 3-tuple (motion, m0, m1)")
+        motion, m0, m1 = shared
+        dev = self.geometry_device
+        if (
+            not isinstance(motion, torch.Tensor)
+            or not motion.is_cuda
+            or motion.device != dev
+            or motion.shape != (2, 2, 544, 960)
+            or motion.dtype not in (torch.float16, torch.float32)
+            or not motion.is_contiguous()
+        ):
+            raise ValueError(
+                "native synthesis requires contiguous FP16/FP32 CUDA motion of shape (2, 2, 544, 960)"
+            )
+        for name, m in (("m0", m0), ("m1", m1)):
+            if (
+                not isinstance(m, torch.Tensor)
+                or not m.is_cuda
+                or m.device != dev
+                or m.shape != (1, 1, 544, 960)
+                or m.dtype not in (torch.float16, torch.float32)
+                or not m.is_contiguous()
+            ):
+                raise ValueError(
+                    f"{name} must be a contiguous FP16/FP32 CUDA tensor of shape (1, 1, 544, 960) on {dev}"
+                )
+        if m0.dtype != m1.dtype:
+            raise ValueError(
+                f"MetricNet outputs m0 and m1 must have matching dtypes, got {m0.dtype} vs {m1.dtype}"
+            )
+        if len(a) < 4 or len(b) < 4:
+            raise ValueError("Prepared endpoints must contain at least (rgb, f1, f2, f3)")
+        expected_shapes = (
+            (1, 3, 544, 960),
+            (1, 64, 544, 960),
+            (1, 128, 272, 480),
+            (1, 192, 136, 240),
+        )
+        for idx, exp_shape in enumerate(expected_shapes):
+            ta, tb = a[idx], b[idx]
+            for label, t_ep in ((f"a[{idx}]", ta), (f"b[{idx}]", tb)):
+                if (
+                    not isinstance(t_ep, torch.Tensor)
+                    or not t_ep.is_cuda
+                    or t_ep.device != dev
+                    or t_ep.shape != exp_shape
+                    or t_ep.dtype != torch.float16
+                ):
+                    raise ValueError(
+                        f"{label} must be an FP16 CUDA tensor of shape {exp_shape} on {dev}"
+                    )
+            if idx == 0:
+                if not ta.is_contiguous() or not tb.is_contiguous():
+                    raise ValueError("Endpoint RGB tensors a[0], b[0] must be contiguous")
+            elif self.uses_phaseC_gridnet:
+                for label, t_ep in ((f"a[{idx}]", ta), (f"b[{idx}]", tb)):
+                    if not t_ep.is_contiguous(memory_format=torch.channels_last):
+                        raise ValueError(f"{label} must be channels_last (NHWC) for Phase C GridNet")
+                    if int(t_ep.data_ptr()) % 16 != 0:
+                        raise ValueError(f"{label} must be 16-byte aligned for Phase C GridNet")
+
+        dest_is_pinned = False
+        if dest is not None:
+            if bits is None:
+                bits = 8 if dest.dtype == torch.uint8 else 10
+            dest_is_pinned, _ = validate_yuv_output_buffer(dest, bits, self.geometry_device)
+
+        if self.uses_phaseC_gridnet:
+            if dest is not None or (bits is not None and self.raw_grid_output):
+                out_bits = int(bits) if bits is not None else (8 if dest.dtype == torch.uint8 else 10)
+                if dest is None:
+                    dest = torch.empty(
+                        _YUV_1080P_LEN,
+                        device=self.geometry_device,
+                        dtype=torch.uint8 if out_bits == 8 else torch.uint16,
+                    )
+                out = self.fusion.synthesize_yuv(
+                    a[0], b[0],
+                    a[1], b[1],
+                    a[2], b[2],
+                    a[3], b[3],
+                    motion, m0, m1,
+                    t_val,
+                    dest=dest,
+                    bits=out_bits,
+                    kernel=kernel,
+                    d_t=d_t,
+                )
+                if dest_is_pinned:
+                    _retain_mapped_dest(dest, self.geometry_device)
+                return out
+            tail_feat = self.fusion.synthesize_tail_feat(
+                a[0], b[0],
+                a[1], b[1],
+                a[2], b[2],
+                a[3], b[3],
+                motion, m0, m1,
+                t_val,
+                d_t=d_t,
+            )
+            if self.raw_grid_output:
+                return tail_feat
+            result = self._run_rgb_tail_fallback(tail_feat)
+            return linear(result.clamp(0, 1), (1080, 1920))
+
+        # Legacy Phase B / TRT path (multi-factor enabled via projection_levels(..., t=t_val, d_t=d_t))
         work = scratch(a[0])
-        levels_in = None
-        if self.use_packed_scales and all(v.is_contiguous() for v in (motion, m0, m1)):
-            levels_in = projection_levels(motion, m0, m1)
-            first_inputs = levels_in[0]
-        else:
-            first_inputs = (*(motion * 0.5).chunk(2), m0 * 0.5, m1 * 0.5)
+        levels_in = projection_levels(motion, m0, m1, t=t_val, d_t=d_t)
         image, first = project_first(
             a[0],
             b[0],
             a[1],
             b[1],
-            *first_inputs,
+            *levels_in[0],
             workspace=work,
             head_slope=self.head_slopes[0],
             hwc8_image=self.fusion_hwc8_image,
         )
         levels = [first]
         for level in (2, 3):
-            if levels_in is None:
-                dims = a[level].shape[-2:]
-                flow = linear(motion, dims).mul_(0.5**level)
-                inputs = (
-                    *flow.chunk(2),
-                    linear(m0, dims).mul_(0.5),
-                    linear(m1, dims).mul_(0.5),
-                )
-            else:
-                inputs = levels_in[level - 1]
             levels.append(
                 _project_level(
                     a[level],
                     b[level],
-                    *inputs,
+                    *levels_in[level - 1],
                     work,
                     head_slope=self.head_slopes[level - 1],
                 )
             )
         (result,) = self.fusion(image, *levels)
+        if dest is not None:
+            enc = self.make_yuv_encoder(bits, kernel)
+            out = enc(result, dest=dest)
+            if dest_is_pinned:
+                _retain_mapped_dest(dest, self.geometry_device)
+            return out
+        if bits is not None and self.raw_grid_output:
+            enc = self.make_yuv_encoder(bits, kernel)
+            return enc(result)
         if self.raw_grid_output:
             return result
         if self.fusion_tail_fused:
             result = self._run_rgb_tail_fallback(result)
         return linear(result.clamp(0, 1), (1080, 1920))
+
+    def synthesize(
+        self,
+        a,
+        b,
+        motion,
+        *,
+        t: float = 0.5,
+        dest: Optional[torch.Tensor] = None,
+        bits: Optional[int] = None,
+        kernel: str = "lanczos",
+        d_t: Optional[torch.Tensor] = None,
+    ):
+        if motion.shape != (2, 2, 544, 960):
+            raise ValueError(
+                "native synthesis requires full bidirectional GMFlow at 544x960"
+            )
+        forward, backward = motion.chunk(2)
+        m0, m1 = self.metric(a[0], b[0], forward, backward)
+        return self.synthesize_at(
+            a, b, (motion, m0, m1), t=t, dest=dest, bits=bits, kernel=kernel, d_t=d_t
+        )
+
+    def __call__(
+        self,
+        a,
+        b,
+        *,
+        t: float = 0.5,
+        dest: Optional[torch.Tensor] = None,
+        bits: Optional[int] = None,
+        kernel: str = "lanczos",
+        d_t: Optional[torch.Tensor] = None,
+    ):
+        shared = self.run_shared(a, b)
+        return self.synthesize_at(
+            a, b, shared, t=t, dest=dest, bits=bits, kernel=kernel, d_t=d_t
+        )

@@ -6,10 +6,12 @@ native_synthesis.py, and yuv.py for clean integration with S2 in bench-verifier)
 
 from __future__ import annotations
 
+import atexit
 import ctypes
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
+import threading
 from typing import Optional
 
 import numpy as np
@@ -21,7 +23,9 @@ from .native_grid import _region
 ROOT = Path(__file__).resolve().parent
 PKG_ROOT = ROOT.parent
 DEFAULT_CHECKPOINT = PKG_ROOT / "models" / "fusionnet_base.pkl"
-DEFAULT_JOINEDTAIL_ONNX = PKG_ROOT / "models" / "realtime_v1" / "joinedtail.onnx"
+DEFAULT_JOINEDTAIL_ONNX = (
+    PKG_ROOT / "최적화 자료" / "2026-11-30" / "실험 기록" / "joinedtail.onnx"
+)
 TAIL_CUTOFF_NODE = "/residual_model_tail/prefix/prefix.1/LeakyRelu"
 TAIL_FEAT_OUTPUT_NAME = "tail_feat"
 
@@ -66,10 +70,58 @@ def _library() -> ctypes.CDLL:
         ptr,  # stream_ptr
     ]
     lib.tail_yuv_fused_run.restype = c_int
+
+    lib.tail_yuv_fused_stage1_band.argtypes = [
+        ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr,
+        ptr, ptr, c_int, c_int, c_int, c_int, c_int, ptr,
+    ]
+    lib.tail_yuv_fused_stage1_band.restype = c_int
+
+    lib.tail_yuv_fused_stage2.argtypes = [
+        ptr, ptr, c_int, ctypes.POINTER(ctypes.c_float), ctypes.POINTER(ctypes.c_float), ptr,
+    ]
+    lib.tail_yuv_fused_stage2.restype = c_int
     return lib
 
 
 _CONFIGURED_DEVICES: set[int] = set()
+_PENDING_MAPPED_LOCK = threading.Lock()
+_PENDING_MAPPED_DESTS: list[tuple[torch.Tensor, torch.cuda.Event]] = []
+
+
+def _prune_or_drain_mapped_dests(sync: bool = False) -> None:
+    with _PENDING_MAPPED_LOCK:
+        if not _PENDING_MAPPED_DESTS:
+            return
+        if sync:
+            pending = list(_PENDING_MAPPED_DESTS)
+            _PENDING_MAPPED_DESTS.clear()
+        else:
+            remaining: list[tuple[torch.Tensor, torch.cuda.Event]] = []
+            for buf, ev in _PENDING_MAPPED_DESTS:
+                try:
+                    if not ev.query():
+                        remaining.append((buf, ev))
+                except Exception:
+                    pass
+            _PENDING_MAPPED_DESTS[:] = remaining
+            return
+    for _buf, ev in pending:
+        try:
+            ev.synchronize()
+        except Exception:
+            pass
+
+
+def _retain_mapped_dest(dest: torch.Tensor, stream: torch.cuda.Stream) -> None:
+    _prune_or_drain_mapped_dests(sync=False)
+    ev = torch.cuda.Event(enable_timing=False)
+    ev.record(stream)
+    with _PENDING_MAPPED_LOCK:
+        _PENDING_MAPPED_DESTS.append((dest, ev))
+
+
+atexit.register(_prune_or_drain_mapped_dests, True)
 
 
 def _ensure_configured(device: torch.device) -> None:
@@ -123,10 +175,35 @@ def _compose_region_fp64(
 def compose_tail_weights_numpy(checkpoint_path: Path = DEFAULT_CHECKPOINT) -> dict[str, np.ndarray]:
     """Compose exact FP64 tail kernels and pack into SM89 HMMA + edge tensor layouts."""
     sd = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+    if not isinstance(sd, dict):
+        raise ValueError(f"Expected state_dict mapping in {checkpoint_path}, got {type(sd).__name__}")
+    expected_shapes = {
+        "residual_model_tail.upsample.0.weight": (256, 64, 3, 3),
+        "residual_model_tail.upsample.0.bias": (256,),
+        "residual_model_tail.conv_last.weight": (3, 64, 3, 3),
+        "residual_model_tail.conv_last.bias": (3,),
+    }
+    for key, exp_shape in expected_shapes.items():
+        if key not in sd:
+            raise ValueError(f"Missing required tail checkpoint key: {key}")
+        t = sd[key]
+        if not isinstance(t, torch.Tensor) or tuple(t.shape) != exp_shape:
+            raise ValueError(
+                f"Malformed tail checkpoint tensor {key}: expected shape {exp_shape}, "
+                f"got {tuple(t.shape) if isinstance(t, torch.Tensor) else type(t).__name__}"
+            )
     ew = sd["residual_model_tail.upsample.0.weight"].double().numpy().reshape(64, 2, 2, 64, 3, 3)
     eb = sd["residual_model_tail.upsample.0.bias"].double().numpy().reshape(64, 2, 2)
     lw = sd["residual_model_tail.conv_last.weight"].double().numpy()
     lb = sd["residual_model_tail.conv_last.bias"].double().numpy()
+    for name, arr in (
+        ("upsample.0.weight", ew),
+        ("upsample.0.bias", eb),
+        ("conv_last.weight", lw),
+        ("conv_last.bias", lb),
+    ):
+        if not np.isfinite(arr).all():
+            raise ValueError(f"Non-finite value in tail checkpoint tensor {name}")
 
     regions = {
         (v, h): _compose_region_fp64(ew, eb, lw, lb, v, h)
@@ -207,7 +284,7 @@ def compose_tail_weights_numpy(checkpoint_path: Path = DEFAULT_CHECKPOINT) -> di
             w_corners[cid, rgb] = np.transpose(w[rgb, 0, 0], (1, 2, 0)).astype(np.float32)
             b_corners[cid, rgb] = float(b[rgb, 0, 0])
 
-    return {
+    packed = {
         "w_mid_mid": np.ascontiguousarray(w_mm_packed),
         "b_mid_mid": np.ascontiguousarray(b32_full),
         "w_lo_mid": np.ascontiguousarray(w_lo_mid),
@@ -221,6 +298,10 @@ def compose_tail_weights_numpy(checkpoint_path: Path = DEFAULT_CHECKPOINT) -> di
         "w_corners": np.ascontiguousarray(w_corners),
         "b_corners": np.ascontiguousarray(b_corners),
     }
+    for pname, parr in packed.items():
+        if not np.isfinite(parr).all():
+            raise ValueError(f"Non-finite value after packing composed tail {pname}")
+    return packed
 
 
 @dataclass(frozen=True)
@@ -302,7 +383,8 @@ def pack_tail_yuv(
         b_row_mode: 0 -> B_ROW=30 (default), 1 -> B_ROW=36, 2 -> B_ROW=24, 3 -> B_ROW=45.
     """
     if (
-        tail_feat.shape != (1, 64, 544, 960)
+        not isinstance(tail_feat, torch.Tensor)
+        or tail_feat.shape != (1, 64, 544, 960)
         or tail_feat.dtype != torch.float16
         or not tail_feat.is_cuda
         or not tail_feat.is_contiguous(memory_format=torch.channels_last)
@@ -312,16 +394,31 @@ def pack_tail_yuv(
         )
     if bits not in (8, 10):
         raise ValueError("Expected 8- or 10-bit output")
+    if b_row_mode not in (0, 1, 2, 3):
+        raise ValueError(f"Expected b_row_mode in (0, 1, 2, 3), got {b_row_mode}")
 
     length = 1080 * 1920 * 3 // 2
     dtype = torch.uint8 if bits == 8 else torch.uint16
     dev = tail_feat.device
 
+    if tail_feat.data_ptr() % 16 != 0:
+        with torch.cuda.device(dev):
+            tail_feat = tail_feat.clone(memory_format=torch.channels_last)
+        if tail_feat.data_ptr() % 16 != 0:
+            raise ValueError(
+                f"Expected 16-byte aligned tail_feat buffer for uint4 loads, got 0x{tail_feat.data_ptr():x}"
+            )
+
     if dest is None:
         dest = torch.empty(length, device=dev, dtype=dtype)
         dest_is_host_pinned = 0
     else:
-        if dest.shape != (length,) or dest.dtype != dtype or not dest.is_contiguous():
+        if (
+            not isinstance(dest, torch.Tensor)
+            or dest.shape != (length,)
+            or dest.dtype != dtype
+            or not dest.is_contiguous()
+        ):
             raise ValueError("Expected contiguous 1D YUV buffer of length 1080*1920*3//2")
         if dest.data_ptr() % 16 != 0:
             raise ValueError(
@@ -340,12 +437,17 @@ def pack_tail_yuv(
         chroma = torch.empty((2, 1080, 1920), device=dev, dtype=torch.float16)
     else:
         if (
-            workspace.shape != (2, 1080, 1920)
+            not isinstance(workspace, torch.Tensor)
+            or workspace.shape != (2, 1080, 1920)
             or workspace.dtype != torch.float16
             or workspace.device != dev
             or not workspace.is_contiguous()
         ):
             raise ValueError("Expected contiguous CUDA FP16 workspace of shape (2, 1080, 1920)")
+        if workspace.data_ptr() % 16 != 0:
+            raise ValueError(
+                f"Expected 16-byte aligned CUDA FP16 workspace for uint4 stores, got 0x{workspace.data_ptr():x}"
+            )
         chroma = workspace
 
     w = load_tail_weights(str(checkpoint_path), dev) if weights is None else weights
@@ -354,6 +456,7 @@ def pack_tail_yuv(
 
     with torch.cuda.device(dev):
         stream = torch.cuda.current_stream(dev)
+        capturing = torch.cuda.is_current_stream_capturing()
         tail_feat.record_stream(stream)
         chroma.record_stream(stream)
         if dest_is_host_pinned == 0:
@@ -385,6 +488,8 @@ def pack_tail_yuv(
         )
         if code != 0:
             raise RuntimeError(f"tail_yuv_fused_run failed with CUDA error {code}")
+        if dest_is_host_pinned == 1 and not capturing:
+            _retain_mapped_dest(dest, stream)
     return dest
 
 
@@ -406,18 +511,31 @@ class FusedTailYUV:
         self.b_row_mode = b_row_mode
         self.weights = load_tail_weights(str(checkpoint_path), self.device)
         self.workspace = torch.empty((2, 1080, 1920), device=self.device, dtype=torch.float16)
+        self._ws_lock = threading.Lock()
+        self._ws_done_event = torch.cuda.Event(enable_timing=False)
+        self._ws_event_recorded = False
         _ensure_configured(self.device)
 
     def __call__(self, tail_feat: torch.Tensor, *, dest: Optional[torch.Tensor] = None) -> torch.Tensor:
-        return pack_tail_yuv(
-            tail_feat,
-            self.bits,
-            self.kernel,
-            dest=dest,
-            workspace=self.workspace,
-            weights=self.weights,
-            b_row_mode=self.b_row_mode,
-        )
+        with self._ws_lock, torch.cuda.device(self.device):
+            stream = torch.cuda.current_stream(self.device)
+            capturing = torch.cuda.is_current_stream_capturing()
+            if not capturing and self._ws_event_recorded:
+                stream.wait_event(self._ws_done_event)
+            try:
+                return pack_tail_yuv(
+                    tail_feat,
+                    self.bits,
+                    self.kernel,
+                    dest=dest,
+                    workspace=self.workspace,
+                    weights=self.weights,
+                    b_row_mode=self.b_row_mode,
+                )
+            finally:
+                if not capturing:
+                    self._ws_done_event.record(stream)
+                    self._ws_event_recorded = True
 
 
 def strip_tail_from_onnx(model):

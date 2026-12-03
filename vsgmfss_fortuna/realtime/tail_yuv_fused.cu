@@ -146,13 +146,14 @@ __device__ __forceinline__ void load_f_full_row_64(
     uint32_t smem_buf_u32,
     const __half* __restrict__ F_in,
     int cy,
+    int f_y_base,
     int q_start,
     int tid
 ) {
     const int chunk = tid & 7;      // 0..7 -> full 128B pixel across 8 contiguous threads
     const int sub_col = tid >> 3;   // 0..15
     const bool y_valid = (cy >= 0 && cy < COARSE_H);
-    const size_t row_off = y_valid ? (static_cast<size_t>(cy) * COARSE_W * COARSE_C) : 0;
+    const size_t row_off = y_valid ? (static_cast<size_t>(cy - f_y_base) * COARSE_W * COARSE_C) : 0;
 
     #pragma unroll
     for (int u = 0; u < 4; ++u) {
@@ -175,6 +176,7 @@ __device__ __forceinline__ void compute_side_col_both_iy(
     const __half* __restrict__ F_in,
     const TailWeightsView& W,
     int p,
+    int f_y_base,
     int bx,
     int tid
 ) {
@@ -195,7 +197,7 @@ __device__ __forceinline__ void compute_side_col_both_iy(
                 #pragma unroll
                 for (int kx = 0; kx < 2; ++kx) {
                     const __half2 h2 = __ldg(reinterpret_cast<const __half2*>(
-                        F_in + (static_cast<size_t>(cy) * COARSE_W + (c0 + kx)) * COARSE_C + c_off
+                        F_in + (static_cast<size_t>(cy - f_y_base) * COARSE_W + (c0 + kx)) * COARSE_C + c_off
                     ));
                     const float2 fv = __half22float2(h2);
                     const int w_off = (ky * 2 + kx) * COARSE_C + c_off;
@@ -266,6 +268,7 @@ __device__ __forceinline__ void compute_edge_row(
     const __half* __restrict__ F_in,
     const TailWeightsView& W,
     bool is_top,
+    int f_y_base,
     int bx,
     int q_start,
     int tid
@@ -289,7 +292,7 @@ __device__ __forceinline__ void compute_edge_row(
             for (int kx = 0; kx < 4; ++kx) {
                 const int cx = q - 1 + kx;
                 if (cx >= 0 && cx < COARSE_W) {
-                    const __half* fp = F_in + (static_cast<size_t>(cy) * COARSE_W + cx) * COARSE_C;
+                    const __half* fp = F_in + (static_cast<size_t>(cy - f_y_base) * COARSE_W + cx) * COARSE_C;
                     const int off = (ky * 4 + kx) * COARSE_C;
                     r_acc += dot64_f16_f32(fp, w_edge + (ix * 3 + 0) * (2 * 4 * COARSE_C) + off);
                     g_acc += dot64_f16_f32(fp, w_edge + (ix * 3 + 1) * (2 * 4 * COARSE_C) + off);
@@ -312,7 +315,7 @@ __device__ __forceinline__ void compute_edge_row(
         for (int ky = 0; ky < 2; ++ky) {
             #pragma unroll 1
             for (int kx = 0; kx < 2; ++kx) {
-                const __half* fp = F_in + (static_cast<size_t>(r0 + ky) * COARSE_W + (c0 + kx)) * COARSE_C;
+                const __half* fp = F_in + (static_cast<size_t>(r0 + ky - f_y_base) * COARSE_W + (c0 + kx)) * COARSE_C;
                 acc += dot64_f16_f32(fp, wc + (ky * 2 + kx) * COARSE_C);
             }
         }
@@ -462,7 +465,10 @@ tail_rgb_y_cbcr_kernel(
     TailWeightsView W,
     void* __restrict__ dest_y_base,
     __half* __restrict__ cb_plane,
-    __half* __restrict__ cr_plane
+    __half* __restrict__ cr_plane,
+    int out_row_lo,
+    int out_row_hi,
+    int f_y_base
 ) {
     __shared__ Stage1V6bSmem S;
 
@@ -484,10 +490,11 @@ tail_rgb_y_cbcr_kernel(
     }
 
     const int bx = blockIdx.x;           // 0..15
-    const int by = blockIdx.y;           // 0 .. (1080/B_ROW - 1)
+    const int by = blockIdx.y;
 
-    const int row_start = by * B_ROW;
-    const int row_end = row_start + B_ROW;
+    const int row_start = out_row_lo + by * B_ROW;
+    if (row_start >= out_row_hi) return;
+    const int row_end = (row_start + B_ROW < out_row_hi) ? (row_start + B_ROW) : out_row_hi;
     const int q_start = bx * 60 - 1;
 
     const int u_first = bilinear_upper(row_start);
@@ -513,7 +520,7 @@ tail_rgb_y_cbcr_kernel(
     const uint32_t smem_f1 = cvta_shared(&S.smem_F[1][0]);
 
     if (u_first == 0) {
-        compute_edge_row(S.rgb_smem[0], F_in, W, true, bx, q_start, tid);
+        compute_edge_row(S.rgb_smem[0], F_in, W, true, f_y_base, bx, q_start, tid);
     }
 
     const int warp_q_base = warp_id * 16;
@@ -539,7 +546,7 @@ tail_rgb_y_cbcr_kernel(
     float acc3[8] = {bias_lo_0, bias_lo_1, bias_lo_0, bias_lo_1, bias_hi_0, bias_hi_1, bias_hi_0, bias_hi_1};
 
     const int n_f_rows = (p_end - p_start) + 4;
-    load_f_full_row_64(smem_f0, F_in, p_start - 1, q_start, tid);
+    load_f_full_row_64(smem_f0, F_in, p_start - 1, f_y_base, q_start, tid);
     cp_async_commit();
 
     // Note: first __syncthreads() inside r==0 guarantees S.smem_W, S.rgb_smem[0], and smem_f0 are ready!
@@ -548,7 +555,7 @@ tail_rgb_y_cbcr_kernel(
         const uint32_t nxt_base = (r & 1) ? smem_f0 : smem_f1;
 
         if (r + 1 < n_f_rows) {
-            load_f_full_row_64(nxt_base, F_in, p_start + r, q_start, tid);
+            load_f_full_row_64(nxt_base, F_in, p_start + r, f_y_base, q_start, tid);
             cp_async_commit();
             cp_async_wait_group<1>();
         } else {
@@ -562,7 +569,7 @@ tail_rgb_y_cbcr_kernel(
             const int p = p_start + (r - 3);
             float sr0 = 0.0f, sg0 = 0.0f, sb0 = 0.0f;
             float sr1 = 0.0f, sg1 = 0.0f, sb1 = 0.0f;
-            compute_side_col_both_iy(sr0, sg0, sb0, sr1, sg1, sb1, F_in, W, p, bx, tid);
+            compute_side_col_both_iy(sr0, sg0, sb0, sr1, sg1, sb1, F_in, W, p, f_y_base, bx, tid);
 
             #pragma unroll 1
             for (int iy = 0; iy < 2; ++iy) {
@@ -638,7 +645,7 @@ tail_rgb_y_cbcr_kernel(
     }
 
     if (l_last == FINE_H - 1 && next_row < row_end) {
-        compute_edge_row(S.rgb_smem[1], F_in, W, false, bx, q_start, tid);
+        compute_edge_row(S.rgb_smem[1], F_in, W, false, f_y_base, bx, q_start, tid);
         __syncthreads();
         emit_1080_row<IS_10BIT>(
             next_row,
@@ -779,6 +786,29 @@ hvchroma_uv_kernel(
 }
 
 template <bool IS_10BIT, int B_ROW>
+cudaError_t launch_stage1_band(
+    const __half* F_in,
+    const TailWeightsView& W,
+    void* dev_dest,
+    __half* cbcr_buf,
+    int out_row_lo,
+    int out_row_hi,
+    int f_y_base,
+    cudaStream_t stream
+) {
+    int n_rows = out_row_hi - out_row_lo;
+    if (n_rows <= 0) return cudaSuccess;
+    dim3 grid(NUM_X_TILES, (n_rows + B_ROW - 1) / B_ROW, 1);
+    dim3 block(128, 1, 1);
+    __half* cb_plane = cbcr_buf;
+    __half* cr_plane = cbcr_buf + static_cast<size_t>(OUT_H) * OUT_W;
+    tail_rgb_y_cbcr_kernel<IS_10BIT, B_ROW><<<grid, block, 0, stream>>>(
+        F_in, W, dev_dest, cb_plane, cr_plane, out_row_lo, out_row_hi, f_y_base
+    );
+    return cudaGetLastError();
+}
+
+template <bool IS_10BIT, int B_ROW>
 cudaError_t launch_stage1(
     const __half* F_in,
     const TailWeightsView& W,
@@ -786,14 +816,7 @@ cudaError_t launch_stage1(
     __half* cbcr_buf,
     cudaStream_t stream
 ) {
-    dim3 grid(NUM_X_TILES, OUT_H / B_ROW, 1);
-    dim3 block(128, 1, 1);
-    __half* cb_plane = cbcr_buf;
-    __half* cr_plane = cbcr_buf + static_cast<size_t>(OUT_H) * OUT_W;
-    tail_rgb_y_cbcr_kernel<IS_10BIT, B_ROW><<<grid, block, 0, stream>>>(
-        F_in, W, dev_dest, cb_plane, cr_plane
-    );
-    return cudaGetLastError();
+    return launch_stage1_band<IS_10BIT, B_ROW>(F_in, W, dev_dest, cbcr_buf, 0, OUT_H, 0, stream);
 }
 
 }  // namespace
@@ -931,6 +954,105 @@ __declspec(dllexport) int tail_yuv_fused_run(
             uint8_t* dest_uv = reinterpret_cast<uint8_t*>(dev_dest) + static_cast<size_t>(OUT_H) * OUT_W;
             hvchroma_uv_kernel<false><<<grid2, block2, 0, stream>>>(cbcr_buf, dest_uv, dx, dy);
         }
+    }
+    return (int)cudaGetLastError();
+}
+
+// Phase C L2-Chained Banded Stage 1: consumes L2-resident tail_feat_band starting at
+// global coarse row f_y_base, emitting 1080p rows [out_row_lo, out_row_hi) to Y + FP16 Cb/Cr.
+// Bit-for-bit identical (0.0 diff) to full-frame Stage 1 when bands partition [0, 1080)!
+__declspec(dllexport) int tail_yuv_fused_stage1_band(
+    const void* tail_feat_band,
+    const void* w_mid_mid,
+    const void* b_mid_mid,
+    const void* w_lo_mid,
+    const void* b_lo_mid,
+    const void* w_hi_mid,
+    const void* b_hi_mid,
+    const void* w_mid_lo,
+    const void* b_mid_lo,
+    const void* w_mid_hi,
+    const void* b_mid_hi,
+    const void* w_corners,
+    const void* b_corners,
+    void* chroma_workspace,
+    void* dev_dest,
+    int bits,
+    int out_row_lo,
+    int out_row_hi,
+    int f_y_base,
+    int b_row_mode,
+    void* stream_ptr
+) {
+    if (!tail_feat_band || !w_mid_mid || !chroma_workspace || !dev_dest)
+        return (int)cudaErrorInvalidValue;
+    if (bits != 8 && bits != 10)
+        return (int)cudaErrorInvalidValue;
+    if (out_row_lo < 0 || out_row_hi > OUT_H || out_row_lo >= out_row_hi)
+        return (int)cudaErrorInvalidValue;
+
+    TailWeightsView W;
+    W.w_mid_mid = reinterpret_cast<const uint4*>(w_mid_mid);
+    W.b_mid_mid = reinterpret_cast<const float*>(b_mid_mid);
+    W.w_lo_mid  = reinterpret_cast<const float*>(w_lo_mid);
+    W.b_lo_mid  = reinterpret_cast<const float*>(b_lo_mid);
+    W.w_hi_mid  = reinterpret_cast<const float*>(w_hi_mid);
+    W.b_hi_mid  = reinterpret_cast<const float*>(b_hi_mid);
+    W.w_mid_lo  = reinterpret_cast<const float*>(w_mid_lo);
+    W.b_mid_lo  = reinterpret_cast<const float*>(b_mid_lo);
+    W.w_mid_hi  = reinterpret_cast<const float*>(w_mid_hi);
+    W.b_mid_hi  = reinterpret_cast<const float*>(b_mid_hi);
+    W.w_corners = reinterpret_cast<const float*>(w_corners);
+    W.b_corners = reinterpret_cast<const float*>(b_corners);
+
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    const __half* F_in = reinterpret_cast<const __half*>(tail_feat_band);
+    __half* cbcr_buf = reinterpret_cast<__half*>(chroma_workspace);
+
+    cudaError_t err = cudaSuccess;
+    if (bits == 10) {
+        if (b_row_mode == 1)      err = launch_stage1_band<true, 36>(F_in, W, dev_dest, cbcr_buf, out_row_lo, out_row_hi, f_y_base, stream);
+        else if (b_row_mode == 2) err = launch_stage1_band<true, 24>(F_in, W, dev_dest, cbcr_buf, out_row_lo, out_row_hi, f_y_base, stream);
+        else if (b_row_mode == 3) err = launch_stage1_band<true, 45>(F_in, W, dev_dest, cbcr_buf, out_row_lo, out_row_hi, f_y_base, stream);
+        else                      err = launch_stage1_band<true, 30>(F_in, W, dev_dest, cbcr_buf, out_row_lo, out_row_hi, f_y_base, stream);
+    } else {
+        if (b_row_mode == 1)      err = launch_stage1_band<false, 36>(F_in, W, dev_dest, cbcr_buf, out_row_lo, out_row_hi, f_y_base, stream);
+        else if (b_row_mode == 2) err = launch_stage1_band<false, 24>(F_in, W, dev_dest, cbcr_buf, out_row_lo, out_row_hi, f_y_base, stream);
+        else if (b_row_mode == 3) err = launch_stage1_band<false, 45>(F_in, W, dev_dest, cbcr_buf, out_row_lo, out_row_hi, f_y_base, stream);
+        else                      err = launch_stage1_band<false, 30>(F_in, W, dev_dest, cbcr_buf, out_row_lo, out_row_hi, f_y_base, stream);
+    }
+    return (int)err;
+}
+
+// Phase C Stage 2 standalone (after all Stage 1 bands finish writing 8.29 MiB FP16 Cb/Cr):
+__declspec(dllexport) int tail_yuv_fused_stage2(
+    const void* chroma_workspace,
+    void* dev_dest,
+    int bits,
+    const float* dx_host,
+    const float* dy_host,
+    void* stream_ptr
+) {
+    if (!chroma_workspace || !dev_dest || !dx_host || !dy_host)
+        return (int)cudaErrorInvalidValue;
+    if (bits != 8 && bits != 10)
+        return (int)cudaErrorInvalidValue;
+
+    Filter12 dx, dy;
+    for (int i = 0; i < 12; ++i) {
+        dx.w[i] = dx_host[i];
+        dy.w[i] = dy_host[i];
+    }
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    const __half* cbcr_buf = reinterpret_cast<const __half*>(chroma_workspace);
+    dim3 grid2(CHROMA_W / 64, CHROMA_H / 15, 2);
+    dim3 block2(128, 1, 1);
+    if (bits == 10) {
+        uint16_t* dest_uv = reinterpret_cast<uint16_t*>(dev_dest) + static_cast<size_t>(OUT_H) * OUT_W;
+        hvchroma_uv_kernel<true><<<grid2, block2, 0, stream>>>(cbcr_buf, dest_uv, dx, dy);
+    } else {
+        uint8_t* dest_uv = reinterpret_cast<uint8_t*>(dev_dest) + static_cast<size_t>(OUT_H) * OUT_W;
+        hvchroma_uv_kernel<false><<<grid2, block2, 0, stream>>>(cbcr_buf, dest_uv, dx, dy);
     }
     return (int)cudaGetLastError();
 }

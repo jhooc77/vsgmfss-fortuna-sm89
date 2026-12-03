@@ -1,291 +1,290 @@
-"""Fixed-size GMFSS endpoint resizing and bidirectional metric input preparation."""
+"""Fixed-size GMFSS endpoint resizing and multi-timestep CUDA projection scale preparation.
+
+Phase C Zero-Triton implementation:
+- `projection_levels(flow, metric0, metric1, t=0.5, *, d_t=None)` dispatches to Track 1's
+  native CUDA `projection_scales_t` kernel (when exported) with a pure-PyTorch CUDA
+  fallback (zero Triton, 100% CUDA-graph safe, supports scalar `t` and device `d_t`).
+- `resize_endpoints`, `resize_endpoints_phase16`, and `pack_metric` use pure-PyTorch CUDA
+  ops (zero Triton import at module load or runtime).
+"""
+
+from __future__ import annotations
+
+import ctypes
+from functools import lru_cache
+import math
+from pathlib import Path
+from typing import Optional
 
 import torch
 import torch.nn.functional as F
-import triton
-import triton.language as tl
+
+_H_FULL, _W_FULL = 1088, 1920
+_H_HALF, _W_HALF = 544, 960
+_DIMS = ((544, 960), (272, 480), (136, 240))
 
 
-@triton.jit
-def _resize_row(source, column, row, width: tl.constexpr):
-    y = tl.maximum(tl.fma(row.to(tl.float32) + 0.5, 1080.0 / 1088.0, -0.5), 0.0)
-    upper = y.to(tl.int32)
-    lower = tl.minimum(upper + 1, 1079)
-    fraction = y - upper
-    a = tl.load(source + upper * width + column).to(tl.float32)
-    b = tl.load(source + lower * width + column).to(tl.float32)
-    a = tl.minimum(1.0, tl.maximum(0.0, a))
-    b = tl.minimum(1.0, tl.maximum(0.0, b))
-    return tl.fma(1.0 - fraction, a, fraction * b)
+@lru_cache(maxsize=1)
+def _scales_cuda_fn():
+    """Locate Track 1's CUDA `projection_scales_t` export if built, else return None."""
+    root = Path(__file__).resolve().parent
+    ptr = ctypes.c_void_p
+    c_int = ctypes.c_int
+    c_float = ctypes.c_float
 
+    # Prefer Python wrapper in phaseC_gridnet if Track 1 exposes one directly.
+    try:
+        from . import phaseC_gridnet  # type: ignore[attr-defined]
 
-@triton.jit
-def _resize_endpoints(source, full, half, block: tl.constexpr):
-    width: tl.constexpr = 1920
-    pixel = tl.program_id(0) * block + tl.arange(0, block)
-    channel = tl.program_id(1)
-    row = 2 * (pixel // 960)
-    column = 2 * (pixel % 960)
-    source += channel * 1080 * width
-    a = _resize_row(source, column, row, width)
-    b = _resize_row(source, column + 1, row, width)
-    c = _resize_row(source, column, row + 1, width)
-    d = _resize_row(source, column + 1, row + 1, width)
-    dest = full + (channel * 1088 + row) * width + column
-    tl.store(dest, a)
-    tl.store(dest + 1, b)
-    tl.store(dest + width, c)
-    tl.store(dest + width + 1, d)
-    top = tl.fma(0.5, a, 0.5 * b)
-    bottom = tl.fma(0.5, c, 0.5 * d)
-    tl.store(half + channel * 544 * 960 + pixel, tl.fma(0.5, top, 0.5 * bottom))
-
-
-def resize_endpoints(source):
-    full = source.new_empty((1, 3, 1088, 1920), dtype=torch.float16)
-    half = source.new_empty((1, 3, 544, 960), dtype=torch.float16)
-    with torch.cuda.device(source.device):
-        _resize_endpoints[(544 * 960 // 128, 3)](
-            source, full, half, 128, enable_fp_fusion=False
+        fn = getattr(phaseC_gridnet, "projection_levels_cuda", None) or getattr(
+            phaseC_gridnet, "projection_scales_t", None
         )
-    return full, half
+        if callable(fn):
+            return ("python", fn)
+    except ImportError:
+        pass
+
+    # Otherwise probe Track 1's projection / gridnet DLLs for C export `projection_scales_t`.
+    for dll_name in (
+        "native_projection_interleaved.dll",
+        "native_projection.dll",
+        "gridnet_l2_engine.dll",
+    ):
+        dll_path = root / dll_name
+        if not dll_path.is_file():
+            continue
+        try:
+            lib = ctypes.CDLL(str(dll_path))
+        except OSError:
+            continue
+        if hasattr(lib, "projection_scales_t_dt"):
+            fn = lib.projection_scales_t_dt
+            fn.argtypes = [
+                ptr, ptr, ptr,      # flow, metric0, metric1
+                ptr, ptr, ptr,      # flow_l1, flow_l2, flow_l3
+                ptr, ptr, ptr,      # metric_l1, metric_l2, metric_l3
+                c_float, ptr,       # t_scalar, d_t_ptr (nullable)
+                c_int, c_int,       # fp32_flow, fp32_metric
+                ptr,                # stream
+            ]
+            fn.restype = c_int
+            return ("c_dt", fn)
+        if hasattr(lib, "projection_scales_t"):
+            fn = lib.projection_scales_t
+            fn.argtypes = [
+                ptr, ptr, ptr,      # flow, metric0, metric1
+                ptr, ptr, ptr,      # flow_l1, flow_l2, flow_l3
+                ptr, ptr, ptr,      # metric_l1, metric_l2, metric_l3
+                c_float, c_float,   # t, one_minus_t
+                c_int, c_int,       # fp32_flow, fp32_metric
+                ptr,                # stream
+            ]
+            fn.restype = c_int
+            return ("c_scalar", fn)
+    return None
 
 
-@triton.jit
-def _resize_endpoints_phase16(source, full, half, norm, BX: tl.constexpr):
-    width: tl.constexpr = 1920
-    plane: tl.constexpr = 1080 * width
-    py = tl.program_id(1)
-    px = tl.program_id(0) * BX + tl.arange(0, BX)
-    mask_px = px < 960
-    x = px[:, None] * 2 + tl.arange(0, 2)[None, :]
-    mask_x = x < width
+def reset_scales_cache() -> None:
+    """Clear cached Track 1 CUDA projection_scales lookup (useful after DLL rebuild)."""
+    _scales_cuda_fn.cache_clear()
 
-    r0 = 2 * py
-    r1 = r0 + 1
-    y0 = tl.maximum(tl.fma(r0.to(tl.float32) + 0.5, 1080.0 / 1088.0, -0.5), 0.0)
-    u0 = y0.to(tl.int32)
-    l0 = tl.minimum(u0 + 1, 1079)
-    f0 = y0 - u0
 
-    y1 = tl.maximum(tl.fma(r1.to(tl.float32) + 0.5, 1080.0 / 1088.0, -0.5), 0.0)
-    u1 = y1.to(tl.int32)
-    l1 = tl.minimum(u1 + 1, 1079)
-    f1 = y1 - u1
+def _pack_phase16(full: torch.Tensor) -> torch.Tensor:
+    """Pack [1, 3, 1088, 1920] FP16 into [1, 16, 544, 960] channels_last (HWC8) phase16."""
+    x = full.view(1, 3, 544, 2, 960, 2).permute(0, 2, 4, 3, 5, 1)
+    out = torch.zeros((1, 544, 960, 4, 4), device=full.device, dtype=torch.float16)
+    out[..., :3] = x.reshape(1, 544, 960, 4, 3)
+    return out.reshape(1, 544, 960, 16).permute(0, 3, 1, 2)
 
-    ru0 = tl.minimum(1.0, tl.maximum(0.0, tl.load(source + u0 * width + x, mask_x, 0.0).to(tl.float32)))
-    rl0 = tl.minimum(1.0, tl.maximum(0.0, tl.load(source + l0 * width + x, mask_x, 0.0).to(tl.float32)))
-    gu0 = tl.minimum(1.0, tl.maximum(0.0, tl.load(source + plane + u0 * width + x, mask_x, 0.0).to(tl.float32)))
-    gl0 = tl.minimum(1.0, tl.maximum(0.0, tl.load(source + plane + l0 * width + x, mask_x, 0.0).to(tl.float32)))
-    bu0 = tl.minimum(1.0, tl.maximum(0.0, tl.load(source + 2 * plane + u0 * width + x, mask_x, 0.0).to(tl.float32)))
-    bl0 = tl.minimum(1.0, tl.maximum(0.0, tl.load(source + 2 * plane + l0 * width + x, mask_x, 0.0).to(tl.float32)))
 
-    r_top = tl.fma(1.0 - f0, ru0, f0 * rl0)
-    g_top = tl.fma(1.0 - f0, gu0, f0 * gl0)
-    b_top = tl.fma(1.0 - f0, bu0, f0 * bl0)
+def resize_endpoints(source: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Resize [1, 3, 1080, 1920] RGB to (1088x1920 FP16, 544x960 FP16)."""
+    clamped = source.float().clamp(0.0, 1.0)
+    full_f32 = F.interpolate(clamped, size=(_H_FULL, _W_FULL), mode="bilinear", align_corners=False)
+    half_f32 = F.interpolate(full_f32, size=(_H_HALF, _W_HALF), mode="bilinear", align_corners=False)
+    return full_f32.half(), half_f32.half()
 
-    if u1 == u0:
-        ru1, gu1, bu1 = ru0, gu0, bu0
-    else:
-        ru1, gu1, bu1 = rl0, gl0, bl0
 
-    if l1 == l0:
-        rl1, gl1, bl1 = rl0, gl0, bl0
-    else:
-        rl1 = tl.minimum(1.0, tl.maximum(0.0, tl.load(source + l1 * width + x, mask_x, 0.0).to(tl.float32)))
-        gl1 = tl.minimum(1.0, tl.maximum(0.0, tl.load(source + plane + l1 * width + x, mask_x, 0.0).to(tl.float32)))
-        bl1 = tl.minimum(1.0, tl.maximum(0.0, tl.load(source + 2 * plane + l1 * width + x, mask_x, 0.0).to(tl.float32)))
+def resize_endpoints_phase16(
+    source: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Resize [1, 3, 1080, 1920] RGB to (phase16 HWC8, 544x960 FP16, ImageNet-norm NHWC)."""
+    full, half = resize_endpoints(source)
+    phase16 = _pack_phase16(full)
+    mean = torch.tensor((0.485, 0.456, 0.406), device=source.device, dtype=torch.float32).view(1, 3, 1, 1)
+    std = torch.tensor((0.229, 0.224, 0.225), device=source.device, dtype=torch.float32).view(1, 3, 1, 1)
+    norm = ((half.float() - mean) / std).half().permute(0, 2, 3, 1).contiguous()
+    return phase16, half, norm
 
-    r_bot = tl.fma(1.0 - f1, ru1, f1 * rl1)
-    g_bot = tl.fma(1.0 - f1, gu1, f1 * gl1)
-    b_bot = tl.fma(1.0 - f1, bu1, f1 * bl1)
 
-    ra, rb = tl.split(r_top)
-    ga, gb = tl.split(g_top)
-    ba, bb = tl.split(b_top)
-    rc, rd = tl.split(r_bot)
-    gc, gd = tl.split(g_bot)
-    bc, bd = tl.split(b_bot)
-
-    R = tl.join(tl.join(ra, rc), tl.join(rb, rd))  # (BX, fy, fx)
-    G = tl.join(tl.join(ga, gc), tl.join(gb, gd))
-    B = tl.join(tl.join(ba, bc), tl.join(bb, bd))
-    Z = tl.zeros((BX, 2, 2), dtype=tl.float32)
-    packed = tl.reshape(tl.join(tl.join(R, B), tl.join(G, Z)), (BX, 16))
-    tl.store(
-        full + (py * 960 + px[:, None]) * 16 + tl.arange(0, 16)[None, :],
-        packed.to(tl.float16),
-        mask_px[:, None],
+def pack_metric(
+    image_grid: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    fwd: torch.Tensor,
+    bwd: torch.Tensor,
+) -> torch.Tensor:
+    """Legacy fallback packer for NativeMetric (pure PyTorch CUDA, zero Triton)."""
+    h, w = _H_HALF, _W_HALF
+    rgb = torch.cat((a.float(), b.float()), dim=0)
+    flow = torch.cat((fwd.float(), bwd.float()), dim=0)
+    normalized = torch.cat(
+        (flow[:, 0:1] * (2.0 / (w - 1)), flow[:, 1:2] * (2.0 / (h - 1))), dim=1
     )
-
-    rm = tl.fma(0.5, tl.fma(0.5, ra, 0.5 * rb), 0.5 * tl.fma(0.5, rc, 0.5 * rd)).to(tl.float16)
-    gm = tl.fma(0.5, tl.fma(0.5, ga, 0.5 * gb), 0.5 * tl.fma(0.5, gc, 0.5 * gd)).to(tl.float16)
-    bm = tl.fma(0.5, tl.fma(0.5, ba, 0.5 * bb), 0.5 * tl.fma(0.5, bc, 0.5 * bd)).to(tl.float16)
-    pix = py * 960 + px
-    tl.store(half + pix, rm, mask_px)
-    tl.store(half + 544 * 960 + pix, gm, mask_px)
-    tl.store(half + 2 * 544 * 960 + pix, bm, mask_px)
-
-    rn = tl.div_rn(rm.to(tl.float32) - 0.485, 0.229).to(tl.float16)
-    gn = tl.div_rn(gm.to(tl.float32) - 0.456, 0.224).to(tl.float16)
-    bn = tl.div_rn(bm.to(tl.float32) - 0.406, 0.225).to(tl.float16)
-    tl.store(norm + pix * 3 + 0, rn, mask_px)
-    tl.store(norm + pix * 3 + 1, gn, mask_px)
-    tl.store(norm + pix * 3 + 2, bn, mask_px)
-
-
-def resize_endpoints_phase16(source):
-    full = torch.empty(
-        (1, 16, 544, 960),
-        device=source.device,
-        dtype=torch.float16,
-        memory_format=torch.channels_last,
+    rgb_grid = (image_grid + normalized).permute(0, 2, 3, 1)
+    warped_rgb = F.grid_sample(
+        rgb.flip((0,)), rgb_grid, align_corners=True, padding_mode="zeros"
     )
-    half = source.new_empty((1, 3, 544, 960), dtype=torch.float16)
-    norm = source.new_empty((1, 544, 960, 3), dtype=torch.float16)
-    with torch.cuda.device(source.device):
-        _resize_endpoints_phase16[(triton.cdiv(960, 64), 544)](
-            source, full, half, norm, 64, num_warps=4, enable_fp_fusion=False
+    error = -(rgb - warped_rgb).abs().mean(dim=1, keepdim=True)
+    y = torch.arange(h, device=a.device, dtype=torch.float32)
+    x = torch.arange(w, device=a.device, dtype=torch.float32)
+    gy, gx = torch.meshgrid(y, x, indexing="ij")
+    px = gx.unsqueeze(0) + flow[:, 0]
+    py = gy.unsqueeze(0) + flow[:, 1]
+    flow_grid = torch.stack(
+        (2.0 * px / (w - 1) - 1.0, 2.0 * py / (h - 1) - 1.0), dim=-1
+    )
+    warped_flow = F.grid_sample(
+        flow.flip((0,)), flow_grid, align_corners=True, padding_mode="zeros"
+    )
+    length = torch.linalg.vector_norm(flow, dim=1)
+    threshold = 0.01 * (length[0] + length[1]) + 0.5
+    occluded = (torch.linalg.vector_norm(flow + warped_flow, dim=1) > threshold).float()
+    return torch.cat(
+        (
+            rgb.reshape(1, 6, h, w),
+            error.reshape(1, 2, h, w),
+            normalized.reshape(1, 4, h, w),
+            occluded.reshape(1, 2, h, w),
+        ),
+        dim=1,
+    ).half()
+
+
+def projection_levels(
+    flow: torch.Tensor,
+    metric0: torch.Tensor,
+    metric1: torch.Tensor,
+    t: float = 0.5,
+    *,
+    d_t: Optional[torch.Tensor] = None,
+) -> list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]:
+    """Build scaled (flow0, flow1, metric0, metric1) inputs for L1/L2/L3 projection at timestep `t`.
+
+    Exact Stock GMFSS scaling:
+      - L1 (544x960): flow0*t, flow1*(1-t), metric0*t, metric1*(1-t)
+      - L2 (272x480): interp(flow0*t)*0.5, interp(flow1*(1-t))*0.5, interp(metric0*t), interp(metric1*(1-t))
+      - L3 (136x240): interp(flow0*t)*0.25, interp(flow1*(1-t))*0.25, interp(metric0*t), interp(metric1*(1-t))
+
+    Uses Track 1's CUDA `projection_scales_t` when available (zero Triton), falling back
+    to exact CUDA PyTorch ops (also zero Triton and CUDA-graph safe with `d_t`).
+    """
+    t_val = float(t)
+    if d_t is None and (not math.isfinite(t_val) or t_val < 0.0 or t_val > 1.0):
+        raise ValueError(f"Expected finite timestep t in [0, 1], got {t!r}")
+    if d_t is not None:
+        if (
+            not isinstance(d_t, torch.Tensor)
+            or not d_t.is_cuda
+            or d_t.device != flow.device
+            or d_t.dtype != torch.float32
+            or d_t.numel() != 1
+        ):
+            raise ValueError("d_t must be a 1-element FP32 CUDA tensor on flow's device")
+        if not torch.cuda.is_current_stream_capturing():
+            dt_scalar = float(d_t.detach().item())
+            if not math.isfinite(dt_scalar) or dt_scalar < 0.0 or dt_scalar > 1.0:
+                raise ValueError(
+                    f"Expected finite device timestep d_t in [0, 1], got {dt_scalar!r}"
+                )
+    if metric0.dtype != metric1.dtype or metric0.dtype not in (torch.float16, torch.float32):
+        raise ValueError(
+            f"metric0 and metric1 must share FP16 or FP32 dtype, got {metric0.dtype} vs {metric1.dtype}"
         )
-    return full, half, norm
 
+    if (
+        flow.is_cuda
+        and flow.shape == (2, 2, 544, 960)
+        and metric0.shape == (1, 1, 544, 960)
+        and metric1.shape == (1, 1, 544, 960)
+        and flow.dtype in (torch.float16, torch.float32)
+        and metric0.dtype in (torch.float16, torch.float32)
+        and metric0.dtype == metric1.dtype
+        and all(v.is_contiguous() and v.device == flow.device for v in (flow, metric0, metric1))
+    ):
+        backend = _scales_cuda_fn()
+        if backend is not None:
+            kind, fn = backend
+            if kind == "python":
+                return fn(flow, metric0, metric1, t=t_val, d_t=d_t)
+            if kind == "c_dt" or (kind == "c_scalar" and d_t is None):
+                flows = [flow.new_empty((2, 2, h, w)) for h, w in _DIMS]
+                metrics = [metric0.new_empty((2, 1, h, w)) for h, w in _DIMS]
+                with torch.cuda.device(flow.device):
+                    stream = torch.cuda.current_stream(flow.device)
+                    for tensor in (flow, metric0, metric1, *flows, *metrics):
+                        tensor.record_stream(stream)
+                    if d_t is not None:
+                        d_t.record_stream(stream)
+                    fp32_flow = int(flow.dtype == torch.float32)
+                    fp32_metric = int(metric0.dtype == torch.float32)
+                    if kind == "c_dt":
+                        rc = fn(
+                            flow.data_ptr(),
+                            metric0.data_ptr(),
+                            metric1.data_ptr(),
+                            flows[0].data_ptr(),
+                            flows[1].data_ptr(),
+                            flows[2].data_ptr(),
+                            metrics[0].data_ptr(),
+                            metrics[1].data_ptr(),
+                            metrics[2].data_ptr(),
+                            t_val,
+                            d_t.data_ptr() if d_t is not None else 0,
+                            fp32_flow,
+                            fp32_metric,
+                            stream.cuda_stream,
+                        )
+                    else:
+                        rc = fn(
+                            flow.data_ptr(),
+                            metric0.data_ptr(),
+                            metric1.data_ptr(),
+                            flows[0].data_ptr(),
+                            flows[1].data_ptr(),
+                            flows[2].data_ptr(),
+                            metrics[0].data_ptr(),
+                            metrics[1].data_ptr(),
+                            metrics[2].data_ptr(),
+                            t_val,
+                            1.0 - t_val,
+                            fp32_flow,
+                            fp32_metric,
+                            stream.cuda_stream,
+                        )
+                    if rc != 0:
+                        raise RuntimeError(f"projection_scales_t CUDA error {rc}")
+                return [(*f.chunk(2), *m.chunk(2)) for f, m in zip(flows, metrics)]
 
-@triton.jit
-def _warp_inputs(
-    a, b, fwd, bwd, image_grid, planes, grids, output, block: tl.constexpr
-):
-    width: tl.constexpr = 960
-    height: tl.constexpr = 544
-    size: tl.constexpr = width * height
-    p = tl.program_id(0) * block + tl.arange(0, block)
-    direction = tl.program_id(1)
-    rgb = a if direction == 0 else b
-    flow = fwd if direction == 0 else bwd
-    dest = planes + (1 - direction) * 3 * size + p
-    for c in tl.static_range(3):
-        value = tl.load(rgb + c * size + p).to(tl.float32)
-        tl.store(dest + c * size, value)
-        tl.store(output + (direction * 3 + c) * size + p, value)
-    for axis in tl.static_range(2):
-        motion = tl.load(flow + axis * size + p).to(tl.float32)
-        extent = width - 1 if axis == 0 else height - 1
-        position = (p % width if axis == 0 else p // width).to(tl.float32)
-        normalized = motion * (2.0 / extent)
-        tl.store(output + (8 + direction * 2 + axis) * size + p, normalized)
-        tl.store(dest + (6 + axis) * size, motion)
-        grid = grids + 2 * (direction * size + p) + axis
-        tl.store(grid, tl.load(image_grid + axis * size + p) + normalized)
-        tl.store(grid + 4 * size, (2.0 * (position + motion)) * (1.0 / extent) - 1.0)
-    tl.store(dest + 8 * size, 0.0)
-
-
-@triton.jit
-def _warp_errors(planes, warped, output, block: tl.constexpr):
-    size: tl.constexpr = 544 * 960
-    p = tl.program_id(0) * block + tl.arange(0, block)
-    direction = tl.program_id(1)
-    src = planes + (1 - direction) * 3 * size + p
-    sampled = warped + direction * 3 * size + p
-    error = tl.full((block,), 0.0, tl.float32)
-    for c in tl.static_range(3):
-        error += tl.abs(tl.load(src + c * size) - tl.load(sampled + c * size))
-    # Preserve negative zero when the reconstruction error vanishes.
-    mean = (error * (1.0 / 3.0)).to(tl.float16).to(tl.uint16, bitcast=True)
-    tl.store(
-        output + (6 + direction) * size + p,
-        (mean | 0x8000).to(tl.uint16).to(tl.float16, bitcast=True),
-    )
-    src += 6 * size
-    dx = tl.load(src)
-    dy = tl.load(src + size)
-    opposite = planes + (2 + direction) * 3 * size + p
-    ex = tl.load(opposite)
-    ey = tl.load(opposite + size)
-    threshold = 0.5 + 0.01 * (
-        tl.sqrt_rn(dx * dx + dy * dy) + tl.sqrt_rn(ex * ex + ey * ey)
-    )
-    dx += tl.load(sampled + 6 * size)
-    dy += tl.load(sampled + 7 * size)
-    tl.store(
-        output + (12 + direction) * size + p,
-        (tl.sqrt_rn(dx * dx + dy * dy) > threshold).to(tl.float32),
-    )
-
-
-def pack_metric(image_grid, a, b, fwd, bwd):
-    # RGB and flow have different coordinate conventions. Give each its own
-    # sampling grid while retaining the same library interpolation arithmetic.
-    planes = a.new_empty((4, 3, 544, 960), dtype=torch.float32)
-    grids = a.new_empty((4, 544, 960, 2), dtype=torch.float32)
-    output = a.new_empty((1, 14, 544, 960), dtype=torch.float16)
-    launch = (544 * 960 // 128, 2)
-    with torch.cuda.device(a.device):
-        _warp_inputs[launch](
-            a,
-            b,
-            fwd,
-            bwd,
-            image_grid,
-            planes,
-            grids,
-            output,
-            128,
-            enable_fp_fusion=False,
-        )
-        warped = F.grid_sample(planes, grids, align_corners=True, padding_mode="zeros")
-        _warp_errors[launch](planes, warped, output, 128, enable_fp_fusion=False)
-    return output
-
-
-@triton.jit
-def _projection_scales(
-    src, other, full, half, quarter, block: tl.constexpr, metric: tl.constexpr
-):
-    # All planes have an integral number of blocks for the native size.
-    group = tl.program_id(0)
-    plane = tl.program_id(1)
-    first: tl.constexpr = 544 * 960 // block
-    second: tl.constexpr = 272 * 480 // block
-    if metric:
-        source = tl.where(plane == 0, src, other)
+    # Pure PyTorch CUDA fallback (zero Triton, supports arbitrary t & CUDA-graph d_t)
+    if d_t is not None:
+        t_flat = d_t.reshape(1)
+        scale_vec = torch.cat((t_flat, 1.0 - t_flat), dim=0).view(2, 1, 1, 1)
+        sf = scale_vec.to(dtype=flow.dtype)
+        sm = scale_vec.to(dtype=metric0.dtype)
+        f1 = flow * sf
+        m1 = torch.cat((metric0, metric1), dim=0) * sm
     else:
-        source = src + plane * 544 * 960
-    lane = tl.arange(0, block)
-    if group < first:
-        p = group * block + lane
-        tl.store(full + plane * 544 * 960 + p, tl.load(source + p) * 0.5)
-    else:
-        small = group >= first + second
-        p = (group - first - tl.where(small, second, 0)) * block + lane
-        w = tl.where(small, 240, 480)
-        factor = tl.where(small, 4, 2)
-        x = (p % w) * factor + tl.where(small, 1, 0)
-        y = (p // w) * factor + tl.where(small, 1, 0)
-        sample = source + y * 960 + x
-        a = tl.load(sample).to(tl.float32)
-        b = tl.load(sample + 1).to(tl.float32)
-        c = tl.load(sample + 960).to(tl.float32)
-        d = tl.load(sample + 961).to(tl.float32)
-        top = tl.fma(0.5, a, 0.5 * b)
-        bottom = tl.fma(0.5, c, 0.5 * d)
-        # Preserve interpolate() rounding before the separate scale operation.
-        value = tl.fma(0.5, top, 0.5 * bottom)
-        scale = 0.5 if metric else tl.where(small, 0.125, 0.25)
-        value = value.to(src.dtype.element_ty).to(tl.float32)
-        dest = tl.where(small, quarter + plane * 136 * 240, half + plane * 272 * 480)
-        tl.store(dest + p, value * scale)
+        f0, f1_b = flow.chunk(2)
+        f1 = torch.cat((f0 * t_val, f1_b * (1.0 - t_val)), dim=0)
+        m1 = torch.cat((metric0 * t_val, metric1 * (1.0 - t_val)), dim=0)
 
-
-def projection_levels(flow, metric0, metric1):
-    block = 128
-    dims = ((544, 960), (272, 480), (136, 240))
-    flows = [flow.new_empty((2, 2, h, w)) for h, w in dims]
-    metrics = [metric0.new_empty((2, 1, h, w)) for h, w in dims]
-    groups = sum(h * w for h, w in dims) // block
-    _projection_scales[(groups, 4)](
-        flow, flow, *flows, block, False, num_warps=4, enable_fp_fusion=False
-    )
-    _projection_scales[(groups, 2)](
-        metric0, metric1, *metrics, block, True, num_warps=4, enable_fp_fusion=False
-    )
-    return [(*f.chunk(2), *m.chunk(2)) for f, m in zip(flows, metrics)]
+    f2 = F.interpolate(f1, size=(272, 480), mode="bilinear", align_corners=False) * 0.5
+    f3 = F.interpolate(f1, size=(136, 240), mode="bilinear", align_corners=False) * 0.25
+    m2 = F.interpolate(m1, size=(272, 480), mode="bilinear", align_corners=False)
+    m3 = F.interpolate(m1, size=(136, 240), mode="bilinear", align_corners=False)
+    return [
+        (*f1.chunk(2), *m1.chunk(2)),
+        (*f2.chunk(2), *m2.chunk(2)),
+        (*f3.chunk(2), *m3.chunk(2)),
+    ]

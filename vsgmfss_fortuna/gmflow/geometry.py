@@ -2,8 +2,12 @@ import torch
 import torch.nn.functional as F
 
 
-def coords_grid(b, h, w, homogeneous=False, device=None):
-    y, x = torch.meshgrid(torch.arange(h), torch.arange(w), indexing='ij')  # [H, W]
+def coords_grid(b, h, w, homogeneous=False, device=None, dtype=torch.float32):
+    y, x = torch.meshgrid(
+        torch.arange(h, device=device, dtype=dtype),
+        torch.arange(w, device=device, dtype=dtype),
+        indexing='ij',
+    )  # [H, W]
 
     stacks = [x, y]
 
@@ -11,13 +15,8 @@ def coords_grid(b, h, w, homogeneous=False, device=None):
         ones = torch.ones_like(x)  # [H, W]
         stacks.append(ones)
 
-    grid = torch.stack(stacks, dim=0).float()  # [2, H, W] or [3, H, W]
-
+    grid = torch.stack(stacks, dim=0)  # [2, H, W] or [3, H, W]
     grid = grid[None].repeat(b, 1, 1, 1)  # [B, 2, H, W] or [B, 3, H, W]
-
-    if device is not None:
-        grid = grid.to(device)
-
     return grid
 
 
@@ -66,7 +65,7 @@ def flow_warp(feature, flow, mask=False, padding_mode='zeros'):
     b, c, h, w = feature.size()
     assert flow.size(1) == 2
 
-    grid = coords_grid(b, h, w).to(flow) + flow  # [B, 2, H, W]
+    grid = coords_grid(b, h, w, device=flow.device, dtype=flow.dtype) + flow  # [B, 2, H, W]
 
     return bilinear_sample(feature, grid, padding_mode=padding_mode,
                            return_mask=mask)

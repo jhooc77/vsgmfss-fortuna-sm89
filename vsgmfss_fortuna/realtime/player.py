@@ -14,6 +14,7 @@ Supports:
 from __future__ import annotations
 
 import gc
+from fractions import Fraction
 from threading import Lock
 from typing import Optional
 
@@ -237,7 +238,7 @@ def desktop_clip(
             sc_threshold=sc_threshold,
         )
 
-    return interpolate_yuv(
+    out = interpolate_yuv(
         source,
         rgb_path,
         threshold=sc_threshold,
@@ -249,6 +250,13 @@ def desktop_clip(
         fps_den=fps_den,
         sc=sc,
     )
+    factor = out.fps / source.fps if source.fps else Fraction(factor_num, factor_den)
+    if factor.denominator == 1:
+        # The DirectShow bridge sums output durations to build its presentation clock.
+        # Split each actual source interval, including gaps after a seek or a dropped frame.
+        timing = vs.core.std.Interleave([source] * factor.numerator)
+        out = out.std.CopyFrameProps(timing, props=["_DurationNum", "_DurationDen"])
+    return out
 
 
 def mpv_clip(

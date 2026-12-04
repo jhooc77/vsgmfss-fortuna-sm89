@@ -1,6 +1,6 @@
 """Multi-factor CUDA Graph driver replaying GMFSS pairs between mapped pinned host buffers.
 
-Multi-Factor Hardened Architecture:
+Phase C Multi-Factor & Astra-Hardened Architecture:
 - `prepare[0..1]`, `shared[0..1]` (Motion + MetricNet ONCE per pair), and `k` sequential
   `synth[bank][j]` CUDA Graphs (for `k = 1, 2, 3, ...` midpoints `t_1..t_k` on ONE
   `graph_pool_handle()`, zero cross-`t` corruption, dynamic 4-byte `d_t` update for
@@ -8,7 +8,7 @@ Multi-Factor Hardened Architecture:
 - Per-frame completion events `synth_events[bank][j]` allow the 1-worker AVX2 unpack
   thread to unpack midpoint `j` immediately while the GPU synthesizes midpoint `j+1`
   or prepares the next source pair on the alternate bank.
-- Hardened runtime safety:
+- Full Astra hardening:
   * `_submit_lock` + single serialized compute stream with event bridging (`_bridge_enter`
     / `_bridge_exit`) and in-flight mapped-owner retention (`last_event`, `synchronize()`).
   * Zero-initialized device slots + non-destructive isolated-scratch lazy graph capture.
@@ -23,6 +23,7 @@ from __future__ import annotations
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import math
+import os
 from threading import RLock
 from typing import Callable, Optional
 import warnings
@@ -93,6 +94,7 @@ class PinnedPair:
         piped: Optional[bool] = None,
         height: Optional[int] = None,
         width: Optional[int] = None,
+        use_cuda_graph: Optional[bool] = None,
     ):
         self.model = model
         self.decode = decode
@@ -153,6 +155,11 @@ class PinnedPair:
         self.ready = False
         self.fallback = None
         self.graph_fallback_count = 0
+        if use_cuda_graph is None:
+            env_cg = os.environ.get("GMFSS_CUDA_GRAPH", "").strip().lower()
+            self.use_cuda_graph = env_cg in ("1", "true", "yes")
+        else:
+            self.use_cuda_graph = bool(use_cuda_graph)
         self.mapped_output_verified = False
         self.uses_mapped_output = False
         self.left = 0
@@ -173,7 +180,7 @@ class PinnedPair:
                 self.batch_results[bank].append(torch.empty_like(result, pin_memory=True))
         self.results: list[torch.Tensor] = [self.batch_results[0][0], self.batch_results[1][0]]
 
-        # Zero-initialized device staging slots + async upload stream.
+        # Zero-initialized device staging slots + async upload stream (Astra P1 #3).
         self.inputs: Optional[list[torch.Tensor]] = None
         self.dev_inputs: Optional[list[torch.Tensor]] = None
         with torch.cuda.device(self.device):
@@ -274,7 +281,7 @@ class PinnedPair:
         PinnedPair._last_instance = weakref.ref(self)
 
     # ------------------------------------------------------------------
-    # Stream bridging, lifetime tracking & buffer validation
+    # Stream bridging, lifetime tracking & buffer validation (Astra P1)
     # ------------------------------------------------------------------
     @property
     def last_event(self) -> Optional[torch.cuda.Event]:
@@ -363,7 +370,7 @@ class PinnedPair:
         return True
 
     # ------------------------------------------------------------------
-    # Bank pending drain & reset safety
+    # Bank pending drain & reset safety (Astra P2)
     # ------------------------------------------------------------------
     def _drain_bank_pending(self, bank: int) -> None:
         """Drain EVERY pending CPU unpack future on `bank` before releasing it."""
@@ -416,6 +423,8 @@ class PinnedPair:
             self.staged_frame_idx = [-1, -1]
             self._bank_key = [None, None]
             self.left = 0
+            if not getattr(self, "use_cuda_graph", False):
+                self.endpoints = [None, None]
 
     def shutdown(self) -> None:
         """Serialize teardown with submissions, fence all GPU writes, and drain unpack workers."""
@@ -580,7 +589,7 @@ class PinnedPair:
 
     def _ensure_k_graphs(self, needed_k: int) -> None:
         self._ensure_k_buffers(needed_k)
-        if not self.ready:
+        if not self.ready or not self.use_cuda_graph:
             return
         with torch.cuda.device(self.device), torch.cuda.stream(self.stream):
             captured_any = False
@@ -593,15 +602,29 @@ class PinnedPair:
                 self.stream.synchronize()
 
     def _capture(self) -> None:
-        """Warm up on isolated scratch and capture prepare + shared[0..1] + synth[bank][j].
+        """Initialize eager execution or warm up and capture CUDA graphs.
 
         Never mutates live staged inputs `self.dev_inputs` or `self.staging` or `self.batch_results`.
         """
         with self._submit_lock:
             if self.ready:
                 return
+            if not self.use_cuda_graph:
+                with torch.cuda.device(self.device), torch.cuda.stream(self.stream):
+                    if self._use_direct_yuv or self.encode_pinned is not None:
+                        try:
+                            self._verify_all_mapped_outputs()
+                        except ValueError:
+                            self.mapped_output_verified = False
+                            if not self._use_direct_yuv:
+                                self.encode_pinned = None
+                    if self.inputs is None and getattr(self, "device_input", None) is None:
+                        self.device_input = torch.zeros_like(self.staging[0], device=self.device)
+                self.endpoints = [None, None]
+                self.ready = True
+                return
             with torch.cuda.device(self.device), torch.cuda.stream(self.stream):
-                # 1. Isolated scratch warmup (zero mutation of live slots)
+                # 1. Isolated scratch warmup (Astra P1 #3: zero mutation of live slots)
                 dummy_in = torch.zeros_like(self.staging[0], device=self.device)
                 dummy_out = torch.empty_like(self.batch_results[0][0], device=self.device)
                 dummy_dt = (
@@ -772,7 +795,13 @@ class PinnedPair:
         with torch.cuda.device(self.device), torch.cuda.stream(self.stream):
             if self.overlap_io:
                 self.stream.wait_event(self.dev_upload_events[dev_slot])
-            self.prepare[dev_slot].replay()
+            if self.use_cuda_graph:
+                self.prepare[dev_slot].replay()
+            else:
+                with torch.no_grad():
+                    self.endpoints[dev_slot] = self._prepare_slot(
+                        getattr(self, "device_input", None), self.input_slot(dev_slot)
+                    )
             if self.overlap_io:
                 self.consumed_events[dev_slot].record(self.stream)
         self.slot_frame_idx[dev_slot] = frame_idx
@@ -909,20 +938,48 @@ class PinnedPair:
                         self._bridge_exit(caller_stream, bridged, record_event=True)
                     self._bank_key[bank] = key
                 else:
-                    if k > len(self.synth[0]):
-                        self._ensure_k_graphs(k)
+                    if self.use_cuda_graph:
+                        if k > len(self.synth[0]):
+                            self._ensure_k_graphs(k)
+                    else:
+                        self._ensure_k_buffers(k)
                     left_slot, right_slot = self.resolve_pair_slots(s0, s1, f0, f1, pack_fn)
                     bank = left_slot
-                    # Drain EVERY pending AVX2 unpack future on `bank` before GPU writes it!
+                    # Astra P2: Drain EVERY pending AVX2 unpack future on `bank` before GPU writes it!
                     self._drain_bank_pending(bank)
                     self._bank_key[bank] = None
                     self.left = right_slot
 
                     with torch.cuda.device(self.device), torch.cuda.stream(self.stream):
                         bridged = self._bridge_enter(caller_stream)
-                        self.shared[bank].replay()
-                        for j, t_val in enumerate(key[1]):
-                            self._update_dt_and_replay_synth(bank, j, t_val)
+                        if self.use_cuda_graph:
+                            self.shared[bank].replay()
+                            for j, t_val in enumerate(key[1]):
+                                self._update_dt_and_replay_synth(bank, j, t_val)
+                        else:
+                            with torch.no_grad():
+                                a_ep = self.endpoints[left_slot]
+                                b_ep = self.endpoints[right_slot]
+                                sh = (
+                                    self.model.run_shared(a_ep, b_ep)
+                                    if hasattr(self.model, "run_shared")
+                                    else None
+                                )
+                                for j, t_val in enumerate(key[1]):
+                                    tf = float(t_val)
+                                    if not math.isfinite(tf) or tf < 0.0 or tf > 1.0:
+                                        raise ValueError(
+                                            f"Expected finite timestep t in [0, 1], got {t_val!r}"
+                                        )
+                                    self._run_synth_body(
+                                        a_ep,
+                                        b_ep,
+                                        sh,
+                                        self.batch_results[bank][j],
+                                        tf,
+                                        None,
+                                    )
+                                    self.synth_events[bank][j].record(self.stream)
                         self._bridge_exit(caller_stream, bridged, record_event=True)
 
                     self._bank_key[bank] = key
@@ -954,7 +1011,7 @@ class PinnedPair:
             return output_frame
 
     # ------------------------------------------------------------------
-    # Direct API for verification & unit tests
+    # Direct API for verification & unit tests (Astra P1 #1/#2/#3)
     # ------------------------------------------------------------------
     def infer_direct(
         self,
@@ -977,7 +1034,8 @@ class PinnedPair:
 
         with self._submit_lock:
             self._prune_inflight()
-            if use_graph and not self.ready:
+            eff_graph = bool(use_graph and self.use_cuda_graph)
+            if eff_graph and not self.ready:
                 if self.overlap_io:
                     self.upload_stream.synchronize()
                 self._capture()
@@ -991,7 +1049,7 @@ class PinnedPair:
                 elif is_pinned:
                     pinned_owners = (out,)
 
-                if use_graph and self.ready:
+                if eff_graph and self.ready:
                     if prepare_slots:
                         if self.inputs is not None:
                             for s in (left_slot, right_slot):
@@ -1053,7 +1111,15 @@ class PinnedPair:
             with torch.cuda.device(self.device), torch.cuda.stream(self.stream):
                 if self.inputs is not None:
                     self.stream.wait_event(self.dev_upload_events[dev_slot])
-                self.prepare[right].replay()
+                if self.use_cuda_graph:
+                    self.prepare[right].replay()
+                else:
+                    if not self.ready:
+                        self._capture()
+                    with torch.no_grad():
+                        self.endpoints[right] = self._prepare_slot(
+                            getattr(self, "device_input", None), slot
+                        )
                 if self.inputs is not None:
                     self.consumed_events[dev_slot].record(self.stream)
             self.left = right
@@ -1081,11 +1147,36 @@ class PinnedPair:
                 if first is not None:
                     if self.inputs is not None:
                         self.stream.wait_event(self.dev_upload_events[0])
-                    self.reset.replay()
+                    if self.use_cuda_graph:
+                        self.reset.replay()
+                    else:
+                        with torch.no_grad():
+                            self.endpoints[0] = self._prepare_slot(
+                                getattr(self, "device_input", None), 0
+                            )
                     if self.inputs is not None:
                         self.consumed_events[0].record(self.stream)
                 left = self.left
                 self.advance_endpoint()
-                self.shared[left].replay()
-                self._update_dt_and_replay_synth(left, 0, t)
+                if self.use_cuda_graph:
+                    self.shared[left].replay()
+                    self._update_dt_and_replay_synth(left, 0, t)
+                else:
+                    with torch.no_grad():
+                        a_ep = self.endpoints[left]
+                        b_ep = self.endpoints[1 - left]
+                        sh = (
+                            self.model.run_shared(a_ep, b_ep)
+                            if hasattr(self.model, "run_shared")
+                            else None
+                        )
+                        self._run_synth_body(
+                            a_ep,
+                            b_ep,
+                            sh,
+                            self.batch_results[left][0],
+                            float(t),
+                            None,
+                        )
+                    self.synth_events[left][0].record(self.stream)
                 self._bridge_exit(stream, bridged, record_event=True)

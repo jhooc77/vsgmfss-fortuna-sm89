@@ -158,15 +158,15 @@ def _pack_mma_b_u4(w: torch.Tensor) -> torch.Tensor:
 @torch.no_grad()
 def pack_ffn_weights_sm89(layer) -> torch.Tensor:
     """Prepack merge [128,128], mlp[0] [1024,256], mlp[2] [128,1024] for SM89 FFN."""
-    if hasattr(layer, "sm89_ffn_ldg32"):
-        return layer.sm89_ffn_ldg32
+    if hasattr(layer, "sm89_ffn_ldg64") and hasattr(layer, "sm89_ffn_ldg32"):
+        return layer.sm89_ffn_ldg64
     w_merge = layer.merge.weight.detach().to(dtype=torch.float16).contiguous()  # [128, 128]
     w_up = layer.mlp[0].weight.detach().to(dtype=torch.float16).contiguous()    # [1024, 256]
     w_dn = layer.mlp[2].weight.detach().to(dtype=torch.float16).contiguous()    # [128, 1024]
     if w_merge.shape != (128, 128) or w_up.shape != (1024, 256) or w_dn.shape != (128, 1024):
         raise ValueError(f"Unexpected FFN shapes: {tuple(w_merge.shape)}, {tuple(w_up.shape)}, {tuple(w_dn.shape)}")
 
-    # SMEM tile pack [16, 3, 8192] (mode 0: optimal for Coarse 2x8160)
+    # SMEM tile pack [16, 3, 8192] (mode 0: opt-in via GMFSS_FFN_MODE=0)
     up_src = w_up[:, :128].reshape(16, 64, 128).reshape(16, 8192)
     up_msg = w_up[:, 128:].reshape(16, 64, 128).reshape(16, 8192)
     dn = w_dn.reshape(128, 16, 64).permute(1, 0, 2).reshape(16, 8192)
@@ -174,8 +174,20 @@ def pack_ffn_weights_sm89(layer) -> torch.Tensor:
     _check_finite_fp16(packed, "sm89_ffn_pack")
     layer.register_buffer("sm89_ffn_pack", packed, persistent=False)
 
-    # Zero-barrier Direct-LDG.E.128 BN=32 pack (mode 6: BM=128 2M/warp WP=2, optimal for Fine 4x32640)
+    # Zero-barrier Direct-LDG.E.128 BN=64 pack (mode 4: BM=64, 16 KB SMEM / 50% carveout;
+    # default across all resolutions — avoids SM89/CUDA 13 WDDM multi-queue warp faults seen
+    # with 48 KB x 2 = 96 KB SMEM mode=6/0 under concurrent GPU queues like RTX Video HDR).
     wm_ldg = _pack_mma_b_u4(w_merge).reshape(-1)  # 16,384 halfs = 2,048 uint4
+    us64 = _pack_mma_b_u4(w_up[:, :128].reshape(16, 64, 128)).reshape(16, -1)
+    um64 = _pack_mma_b_u4(w_up[:, 128:].reshape(16, 64, 128)).reshape(16, -1)
+    wd64 = _pack_mma_b_u4(w_dn.reshape(128, 16, 64).permute(1, 0, 2)).reshape(16, -1)
+    ldg64 = _check_finite_fp16(
+        torch.cat((wm_ldg, torch.cat((us64, um64, wd64), dim=1).reshape(-1)), dim=0).contiguous(),
+        "sm89_ffn_ldg64",
+    )
+    layer.register_buffer("sm89_ffn_ldg64", ldg64, persistent=False)
+
+    # Zero-barrier Direct-LDG.E.128 BN=32 pack (mode 6: opt-in via GMFSS_FFN_MODE=6)
     us = _pack_mma_b_u4(w_up[:, :128].reshape(32, 32, 128)).reshape(32, -1)
     um = _pack_mma_b_u4(w_up[:, 128:].reshape(32, 32, 128)).reshape(32, -1)
     wd = _pack_mma_b_u4(w_dn.reshape(128, 32, 32).permute(1, 0, 2)).reshape(32, -1)
@@ -184,7 +196,7 @@ def pack_ffn_weights_sm89(layer) -> torch.Tensor:
         "sm89_ffn_ldg32",
     )
     layer.register_buffer("sm89_ffn_ldg32", ldg32, persistent=False)
-    return ldg32
+    return ldg64
 
 
 def _ensure_aligned_contig(t: torch.Tensor) -> torch.Tensor:
@@ -354,14 +366,14 @@ def fused_ffn_cuda(source, attention, layer, order, *, mode: int = -1) -> torch.
         ):
             raise ValueError("Invalid source tensor for fused_ffn_cuda")
         source = _ensure_aligned_contig(source)
-    if not hasattr(layer, "sm89_ffn_ldg32"):
+    if not hasattr(layer, "sm89_ffn_ldg64"):
         pack_ffn_weights_sm89(layer)
 
     env_mode = os.environ.get("GMFSS_FFN_MODE", "").strip()
     if mode < 0 and env_mode in ("0", "4", "6"):
         mode = int(env_mode)
     if mode < 0:
-        eff_mode = 0 if length <= 8160 else 6
+        eff_mode = 4
     else:
         eff_mode = mode
 

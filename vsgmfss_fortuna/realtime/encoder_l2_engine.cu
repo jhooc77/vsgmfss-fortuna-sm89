@@ -161,7 +161,12 @@ struct YuvFilter6 {
 };
 
 __device__ __forceinline__ int reflect_idx(int i, int n) {
-    return (i < 0) ? (-i - 1) : ((i >= n) ? (2 * n - 1 - i) : i);
+    if (n <= 1) return 0;
+    while (i < 0 || i >= n) {
+        if (i < 0) i = -i - 1;
+        if (i >= n) i = 2 * n - 1 - i;
+    }
+    return i;
 }
 
 template <typename SrcT>
@@ -435,6 +440,493 @@ yuv1080_to_endpoints_kernel(
         const uint4 val = *reinterpret_cast<const uint4*>(s_norm + r_loc * 96 + vec * 8);
         *reinterpret_cast<uint4*>(norm_out + (static_cast<size_t>(out_py) * 960 + px_base) * 3 + vec * 8) = val;
     }
+}
+
+// ============================================================================
+// 1b. Dynamic Any-Resolution Zero-Triton YUV420P -> NativeEndpoints
+//     - 1D-Y fast path when W_in == W_pad (zero X-lerp; skips Y-lerp when H_in == H_pad)
+//     - General 2D align_corners=False bilinear path when W_in < W_pad
+//     - Scalar __ldg reads from src_yuv (safe for odd CW e.g. 854x480 CW=427)
+//     - 100% 16B-aligned STG.E.128 writes to full_out/half_out/norm_out (W_pad % 64 == 0)
+// ============================================================================
+
+template <typename SrcT, int SMEM_COLS>
+__device__ __forceinline__ void eval_rgb_row_from_smem_dyn(
+    const SrcT* __restrict__ src_y,
+    const float (*__restrict__ smem_cb)[SMEM_COLS],
+    const float (*__restrict__ smem_cr)[SMEM_COLS],
+    int sy,
+    int x,
+    int W_in,
+    int s_col,
+    int j_min,
+    float inv_224s,
+    float inv_219s,
+    float off_128s,
+    float off_16s,
+    const YuvFilter6& filt,
+    float& r, float& g, float& b)
+{
+    const bool even = ((sy & 1) == 0);
+    const int base_j = ((sy + 1) >> 1) - 3;
+    float cb = 0.0f;
+    float cr = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 6; ++k) {
+        const int jr = (base_j + k) - j_min;
+        const float c = even ? filt.uy0[k] : filt.uy1[k];
+        cb = __fadd_rn(cb, __fmul_rn(c, smem_cb[jr][s_col]));
+        cr = __fadd_rn(cr, __fmul_rn(c, smem_cr[jr][s_col]));
+    }
+    cb = __fmul_rn(__fsub_rn(cb, off_128s), inv_224s);
+    cr = __fmul_rn(__fsub_rn(cr, off_128s), inv_224s);
+    const float y_raw = static_cast<float>(__ldg(src_y + static_cast<size_t>(sy) * W_in + x));
+    const float l = __fmul_rn(__fsub_rn(y_raw, off_16s), inv_219s);
+
+    constexpr float kGCb = static_cast<float>(0.0722 * 1.8556 / 0.7152);
+    constexpr float kGCr = static_cast<float>(0.2126 * 1.5748 / 0.7152);
+    r = fminf(fmaxf(__fadd_rn(l, __fmul_rn(1.5748f, cr)), 0.0f), 1.0f);
+    b = fminf(fmaxf(__fadd_rn(l, __fmul_rn(1.8556f, cb)), 0.0f), 1.0f);
+    g = fminf(fmaxf(__fsub_rn(__fsub_rn(l, __fmul_rn(kGCb, cb)), __fmul_rn(kGCr, cr)), 0.0f), 1.0f);
+}
+
+template <bool PHASE16>
+__device__ __forceinline__ void store_endpoints_tile_dyn(
+    __half* __restrict__ full_out,
+    __half* __restrict__ half_out,
+    __half* __restrict__ norm_out,
+    __half* __restrict__ s_stage,
+    float r_top, float g_top, float b_top,
+    float r_bot, float g_bot, float b_bot,
+    int H_pad, int W_pad,
+    int bx, int by, int tx, int ty, int tid)
+{
+    const int L1_H = H_pad >> 1;
+    const int L1_W = W_pad >> 1;
+    const int x = bx * 64 + tx;
+    const int py = by * 4 + ty;
+    const int r0 = 2 * py;
+    const int r1 = r0 + 1;
+    const bool x_even = ((x & 1) == 0);
+
+    const float r_top_peer = __shfl_xor_sync(0xffffffffu, r_top, 1);
+    const float g_top_peer = __shfl_xor_sync(0xffffffffu, g_top, 1);
+    const float b_top_peer = __shfl_xor_sync(0xffffffffu, b_top, 1);
+    const float r_bot_peer = __shfl_xor_sync(0xffffffffu, r_bot, 1);
+    const float g_bot_peer = __shfl_xor_sync(0xffffffffu, g_bot, 1);
+    const float b_bot_peer = __shfl_xor_sync(0xffffffffu, b_bot, 1);
+
+    [[maybe_unused]] const int px = x >> 1;
+    if constexpr (PHASE16) {
+        const float v0 = x_even ? r_top : r_bot_peer;
+        const float v1 = x_even ? g_top : g_bot_peer;
+        const float v2 = x_even ? b_top : b_bot_peer;
+        const float v4 = x_even ? r_top_peer : r_bot;
+        const float v5 = x_even ? g_top_peer : g_bot;
+        const float v6 = x_even ? b_top_peer : b_bot;
+        const __half2 p0 = __float22half2_rn(make_float2(v0, v1));
+        const __half2 p1 = __float22half2_rn(make_float2(v2, 0.0f));
+        const __half2 p2 = __float22half2_rn(make_float2(v4, v5));
+        const __half2 p3 = __float22half2_rn(make_float2(v6, 0.0f));
+        uint4 out_u4;
+        memcpy(&out_u4.x, &p0, 4);
+        memcpy(&out_u4.y, &p1, 4);
+        memcpy(&out_u4.z, &p2, 4);
+        memcpy(&out_u4.w, &p3, 4);
+        uint4* full_u4 = reinterpret_cast<uint4*>(full_out);
+        full_u4[(static_cast<size_t>(py) * L1_W + px) * 2 + (x & 1)] = out_u4;
+    } else {
+        const size_t kPlane = static_cast<size_t>(H_pad) * W_pad;
+        full_out[static_cast<size_t>(r0) * W_pad + x] = __float2half_rn(r_top);
+        full_out[static_cast<size_t>(r1) * W_pad + x] = __float2half_rn(r_bot);
+        full_out[kPlane + static_cast<size_t>(r0) * W_pad + x] = __float2half_rn(g_top);
+        full_out[kPlane + static_cast<size_t>(r1) * W_pad + x] = __float2half_rn(g_bot);
+        full_out[2 * kPlane + static_cast<size_t>(r0) * W_pad + x] = __float2half_rn(b_top);
+        full_out[2 * kPlane + static_cast<size_t>(r1) * W_pad + x] = __float2half_rn(b_bot);
+    }
+
+    __syncthreads();
+    __half* s_half = s_stage;
+    __half* s_norm = s_half + 4 * 3 * 32;
+
+    if (x_even) {
+        const int pxl = tx >> 1;
+        const float ra = r_top, rb = r_top_peer, rc = r_bot, rd = r_bot_peer;
+        const float ga = g_top, gb = g_top_peer, gc = g_bot, gd = g_bot_peer;
+        const float ba = b_top, bb = b_top_peer, bc = b_bot, bd = b_bot_peer;
+
+        const __half rm = __float2half_rn(__fmaf_rn(
+            0.5f, __fmaf_rn(0.5f, ra, __fmul_rn(0.5f, rb)),
+            __fmul_rn(0.5f, __fmaf_rn(0.5f, rc, __fmul_rn(0.5f, rd)))));
+        const __half gm = __float2half_rn(__fmaf_rn(
+            0.5f, __fmaf_rn(0.5f, ga, __fmul_rn(0.5f, gb)),
+            __fmul_rn(0.5f, __fmaf_rn(0.5f, gc, __fmul_rn(0.5f, gd)))));
+        const __half bm = __float2half_rn(__fmaf_rn(
+            0.5f, __fmaf_rn(0.5f, ba, __fmul_rn(0.5f, bb)),
+            __fmul_rn(0.5f, __fmaf_rn(0.5f, bc, __fmul_rn(0.5f, bd)))));
+
+        s_half[(ty * 3 + 0) * 32 + pxl] = rm;
+        s_half[(ty * 3 + 1) * 32 + pxl] = gm;
+        s_half[(ty * 3 + 2) * 32 + pxl] = bm;
+
+        constexpr float kInvR = 1.0f / 0.229f;
+        constexpr float kInvG = 1.0f / 0.224f;
+        constexpr float kInvB = 1.0f / 0.225f;
+        auto div_const_rn = [](float num, float den, float inv_den) -> float {
+            float q = __fmul_rn(num, inv_den);
+            float rem = __fmaf_rn(-q, den, num);
+            return __fmaf_rn(rem, inv_den, q);
+        };
+        const __half rn = __float2half_rn(div_const_rn(__fsub_rn(__half2float(rm), 0.485f), 0.229f, kInvR));
+        const __half gn = __float2half_rn(div_const_rn(__fsub_rn(__half2float(gm), 0.456f), 0.224f, kInvG));
+        const __half bn = __float2half_rn(div_const_rn(__fsub_rn(__half2float(bm), 0.406f), 0.225f, kInvB));
+
+        s_norm[ty * 96 + pxl * 3 + 0] = rn;
+        s_norm[ty * 96 + pxl * 3 + 1] = gn;
+        s_norm[ty * 96 + pxl * 3 + 2] = bn;
+    }
+    __syncthreads();
+
+    const int px_base = bx * 32;
+    if (tid < 48) {
+        const int r_loc = tid / 12;
+        const int rem = tid - r_loc * 12;
+        const int plane = rem >> 2;
+        const int vec = rem & 3;
+        const int out_py = by * 4 + r_loc;
+        const uint4 val = *reinterpret_cast<const uint4*>(s_half + (r_loc * 3 + plane) * 32 + vec * 8);
+        *reinterpret_cast<uint4*>(half_out + (static_cast<size_t>(plane) * L1_H + out_py) * L1_W + px_base + vec * 8) = val;
+    } else if (tid < 96) {
+        const int idx = tid - 48;
+        const int r_loc = idx / 12;
+        const int vec = idx - r_loc * 12;
+        const int out_py = by * 4 + r_loc;
+        const uint4 val = *reinterpret_cast<const uint4*>(s_norm + r_loc * 96 + vec * 8);
+        *reinterpret_cast<uint4*>(norm_out + (static_cast<size_t>(out_py) * L1_W + px_base) * 3 + vec * 8) = val;
+    }
+}
+
+template <typename SrcT, bool PHASE16, bool SAME_H>
+__global__ void __launch_bounds__(256, 4)
+yuv1dy_to_endpoints_kernel(
+    const SrcT* __restrict__ src,
+    __half* __restrict__ full_out,
+    __half* __restrict__ half_out,
+    __half* __restrict__ norm_out,
+    int32_t H_in, int32_t W_in,
+    int32_t H_pad,
+    float scale_y,
+    int32_t scale_int,
+    YuvFilter6 filt)
+{
+    const int CW = W_in >> 1;
+    const int CH = H_in >> 1;
+
+    __shared__ __align__(16) float smem_cb[12][64];
+    __shared__ __align__(16) float smem_cr[12][64];
+
+    const int tid = threadIdx.x;
+    const int tx = tid & 63;
+    const int ty = tid >> 6;
+    const int bx = blockIdx.x;
+    const int by = blockIdx.y;
+
+    const int x = bx * 64 + tx;
+    const int py = by * 4 + ty;
+
+    const int r_first = by * 8;
+    const int r_last = r_first + 7;
+    int sy_first, sy_last;
+    if constexpr (SAME_H) {
+        sy_first = r_first;
+        sy_last = r_last;
+    } else {
+        const float y_first = fmaxf(__fmaf_rn(static_cast<float>(r_first) + 0.5f, scale_y, -0.5f), 0.0f);
+        const float y_last = fmaxf(__fmaf_rn(static_cast<float>(r_last) + 0.5f, scale_y, -0.5f), 0.0f);
+        sy_first = static_cast<int>(y_first);
+        if (sy_first > H_in - 1) sy_first = H_in - 1;
+        sy_last = static_cast<int>(y_last) + 1;
+        if (sy_last > H_in - 1) sy_last = H_in - 1;
+    }
+
+    const int j_min = ((sy_first + 1) >> 1) - 3;
+    const int j_max = ((sy_last + 1) >> 1) + 2;
+    const int n_j = j_max - j_min + 1;
+
+    const SrcT* cb_plane = src + static_cast<size_t>(H_in) * W_in;
+    const SrcT* cr_plane = cb_plane + static_cast<size_t>(CH) * CW;
+    const int hx = x >> 1;
+    const bool x_even = ((x & 1) == 0);
+
+    int jj[6];
+    float wx[6];
+    #pragma unroll
+    for (int k = 0; k < 6; ++k) {
+        jj[k] = reflect_idx(hx - 2 + k, CW);
+        wx[k] = x_even ? filt.ux0[k] : filt.ux1[k];
+    }
+
+    for (int jr = ty; jr < n_j; jr += 4) {
+        const int j_ref = reflect_idx(j_min + jr, CH);
+        const SrcT* cb_row = cb_plane + static_cast<size_t>(j_ref) * CW;
+        const SrcT* cr_row = cr_plane + static_cast<size_t>(j_ref) * CW;
+        float v_cb = 0.0f;
+        float v_cr = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 6; ++k) {
+            const float scb = static_cast<float>(__ldg(cb_row + jj[k]));
+            const float scr = static_cast<float>(__ldg(cr_row + jj[k]));
+            v_cb = __fmaf_rn(scb, wx[k], v_cb);
+            v_cr = __fmaf_rn(scr, wx[k], v_cr);
+        }
+        smem_cb[jr][tx] = v_cb;
+        smem_cr[jr][tx] = v_cr;
+    }
+    __syncthreads();
+
+    const float s_f = static_cast<float>(scale_int);
+    const float off_128s = 128.0f * s_f;
+    const float off_16s = 16.0f * s_f;
+    const float inv_224s = fast_exact_rcp(224.0f * s_f);
+    const float inv_219s = fast_exact_rcp(219.0f * s_f);
+
+    const int r0 = 2 * py;
+    const int r1 = r0 + 1;
+    float r_top, g_top, b_top, r_bot, g_bot, b_bot;
+
+    if constexpr (SAME_H) {
+        eval_rgb_row_from_smem_dyn<SrcT, 64>(
+            src, smem_cb, smem_cr, r0, x, W_in, tx, j_min,
+            inv_224s, inv_219s, off_128s, off_16s, filt, r_top, g_top, b_top);
+        eval_rgb_row_from_smem_dyn<SrcT, 64>(
+            src, smem_cb, smem_cr, r1, x, W_in, tx, j_min,
+            inv_224s, inv_219s, off_128s, off_16s, filt, r_bot, g_bot, b_bot);
+    } else {
+        const float y0 = fmaxf(__fmaf_rn(static_cast<float>(r0) + 0.5f, scale_y, -0.5f), 0.0f);
+        int u0 = static_cast<int>(y0);
+        if (u0 > H_in - 1) u0 = H_in - 1;
+        const int l0 = (u0 + 1 < H_in - 1) ? (u0 + 1) : (H_in - 1);
+        const float f0 = __fsub_rn(y0, static_cast<float>(u0));
+
+        const float y1 = fmaxf(__fmaf_rn(static_cast<float>(r1) + 0.5f, scale_y, -0.5f), 0.0f);
+        int u1 = static_cast<int>(y1);
+        if (u1 > H_in - 1) u1 = H_in - 1;
+        const int l1 = (u1 + 1 < H_in - 1) ? (u1 + 1) : (H_in - 1);
+        const float f1 = __fsub_rn(y1, static_cast<float>(u1));
+
+        float ru0, gu0, bu0;
+        eval_rgb_row_from_smem_dyn<SrcT, 64>(
+            src, smem_cb, smem_cr, u0, x, W_in, tx, j_min,
+            inv_224s, inv_219s, off_128s, off_16s, filt, ru0, gu0, bu0);
+        float rl0, gl0, bl0;
+        if (l0 == u0) {
+            rl0 = ru0; gl0 = gu0; bl0 = bu0;
+        } else {
+            eval_rgb_row_from_smem_dyn<SrcT, 64>(
+                src, smem_cb, smem_cr, l0, x, W_in, tx, j_min,
+                inv_224s, inv_219s, off_128s, off_16s, filt, rl0, gl0, bl0);
+        }
+
+        const float one_m_f0 = __fsub_rn(1.0f, f0);
+        r_top = __fmaf_rn(one_m_f0, ru0, __fmul_rn(f0, rl0));
+        g_top = __fmaf_rn(one_m_f0, gu0, __fmul_rn(f0, gl0));
+        b_top = __fmaf_rn(one_m_f0, bu0, __fmul_rn(f0, bl0));
+
+        float ru1, gu1, bu1;
+        if (u1 == u0) {
+            ru1 = ru0; gu1 = gu0; bu1 = bu0;
+        } else if (u1 == l0) {
+            ru1 = rl0; gu1 = gl0; bu1 = bl0;
+        } else {
+            eval_rgb_row_from_smem_dyn<SrcT, 64>(
+                src, smem_cb, smem_cr, u1, x, W_in, tx, j_min,
+                inv_224s, inv_219s, off_128s, off_16s, filt, ru1, gu1, bu1);
+        }
+
+        float rl1, gl1, bl1;
+        if (l1 == l0) {
+            rl1 = rl0; gl1 = gl0; bl1 = bl0;
+        } else if (l1 == u1) {
+            rl1 = ru1; gl1 = gu1; bl1 = bu1;
+        } else {
+            eval_rgb_row_from_smem_dyn<SrcT, 64>(
+                src, smem_cb, smem_cr, l1, x, W_in, tx, j_min,
+                inv_224s, inv_219s, off_128s, off_16s, filt, rl1, gl1, bl1);
+        }
+
+        const float one_m_f1 = __fsub_rn(1.0f, f1);
+        r_bot = __fmaf_rn(one_m_f1, ru1, __fmul_rn(f1, rl1));
+        g_bot = __fmaf_rn(one_m_f1, gu1, __fmul_rn(f1, gl1));
+        b_bot = __fmaf_rn(one_m_f1, bu1, __fmul_rn(f1, bl1));
+    }
+
+    store_endpoints_tile_dyn<PHASE16>(
+        full_out, half_out, norm_out, reinterpret_cast<__half*>(smem_cb),
+        r_top, g_top, b_top, r_bot, g_bot, b_bot,
+        H_pad, W_in, bx, by, tx, ty, tid);
+}
+
+template <typename SrcT, bool PHASE16>
+__global__ void __launch_bounds__(256, 4)
+yuv2d_to_endpoints_kernel(
+    const SrcT* __restrict__ src,
+    __half* __restrict__ full_out,
+    __half* __restrict__ half_out,
+    __half* __restrict__ norm_out,
+    int32_t H_in, int32_t W_in,
+    int32_t H_pad, int32_t W_pad,
+    float scale_y, float scale_x,
+    int32_t scale_int,
+    YuvFilter6 filt)
+{
+    const int CW = W_in >> 1;
+    const int CH = H_in >> 1;
+
+    // 54 * 68 * 4 = 14,688 B SMEM -> 4 CTAs/SM = 58.8 KB <= 99 KB!
+    __shared__ __align__(16) float smem_cb[12][68];
+    __shared__ __align__(16) float smem_cr[12][68];
+    __shared__ __align__(16) float smem_r[10][68];
+    __shared__ __align__(16) float smem_g[10][68];
+    __shared__ __align__(16) float smem_b[10][68];
+
+    const int tid = threadIdx.x;
+    const int tx = tid & 63;
+    const int ty = tid >> 6;
+    const int bx = blockIdx.x;
+    const int by = blockIdx.y;
+
+    const int r_first = by * 8;
+    const int r_last = r_first + 7;
+    const float y_first = fmaxf(__fmaf_rn(static_cast<float>(r_first) + 0.5f, scale_y, -0.5f), 0.0f);
+    const float y_last = fmaxf(__fmaf_rn(static_cast<float>(r_last) + 0.5f, scale_y, -0.5f), 0.0f);
+    int sy_first = static_cast<int>(y_first);
+    if (sy_first > H_in - 1) sy_first = H_in - 1;
+    int sy_last = static_cast<int>(y_last) + 1;
+    if (sy_last > H_in - 1) sy_last = H_in - 1;
+    const int n_sy = sy_last - sy_first + 1;
+
+    const int j_min = ((sy_first + 1) >> 1) - 3;
+    const int j_max = ((sy_last + 1) >> 1) + 2;
+    const int n_j = j_max - j_min + 1;
+
+    const int x_first = bx * 64;
+    const int x_last = x_first + 63;
+    const float xf_first = fmaxf(__fmaf_rn(static_cast<float>(x_first) + 0.5f, scale_x, -0.5f), 0.0f);
+    const float xf_last = fmaxf(__fmaf_rn(static_cast<float>(x_last) + 0.5f, scale_x, -0.5f), 0.0f);
+    int sx_first = static_cast<int>(xf_first);
+    if (sx_first > W_in - 1) sx_first = W_in - 1;
+    int sx_last = static_cast<int>(xf_last) + 1;
+    if (sx_last > W_in - 1) sx_last = W_in - 1;
+    const int n_sx = sx_last - sx_first + 1;
+
+    // Stage 1: Horizontal 6-tap chroma upsampling directly into SMEM (scalar __ldg, odd-CW safe).
+    const SrcT* cb_plane = src + static_cast<size_t>(H_in) * W_in;
+    const SrcT* cr_plane = cb_plane + static_cast<size_t>(CH) * CW;
+
+    auto fill_chroma_col = [&](int s_col) {
+        const int sx = sx_first + s_col;
+        const int hx = sx >> 1;
+        const bool sx_even = ((sx & 1) == 0);
+        int jj[6];
+        float wx[6];
+        #pragma unroll
+        for (int k = 0; k < 6; ++k) {
+            jj[k] = reflect_idx(hx - 2 + k, CW);
+            wx[k] = sx_even ? filt.ux0[k] : filt.ux1[k];
+        }
+        for (int jr = ty; jr < n_j; jr += 4) {
+            const int j_ref = reflect_idx(j_min + jr, CH);
+            const SrcT* cb_row = cb_plane + static_cast<size_t>(j_ref) * CW;
+            const SrcT* cr_row = cr_plane + static_cast<size_t>(j_ref) * CW;
+            float v_cb = 0.0f;
+            float v_cr = 0.0f;
+            #pragma unroll
+            for (int k = 0; k < 6; ++k) {
+                const float scb = static_cast<float>(__ldg(cb_row + jj[k]));
+                const float scr = static_cast<float>(__ldg(cr_row + jj[k]));
+                v_cb = __fmaf_rn(scb, wx[k], v_cb);
+                v_cr = __fmaf_rn(scr, wx[k], v_cr);
+            }
+            smem_cb[jr][s_col] = v_cb;
+            smem_cr[jr][s_col] = v_cr;
+        }
+    };
+
+    if (tx < n_sx) fill_chroma_col(tx);
+    if (tx + 64 < n_sx) fill_chroma_col(tx + 64);
+    __syncthreads();
+
+    // Stage 2: Vertical 6-tap chroma + BT.709 YUV->RGB for source bounding box into SMEM.
+    const float s_f = static_cast<float>(scale_int);
+    const float off_128s = 128.0f * s_f;
+    const float off_16s = 16.0f * s_f;
+    const float inv_224s = fast_exact_rcp(224.0f * s_f);
+    const float inv_219s = fast_exact_rcp(219.0f * s_f);
+
+    auto fill_rgb_col = [&](int s_col) {
+        const int sx = sx_first + s_col;
+        for (int sr = ty; sr < n_sy; sr += 4) {
+            const int sy = sy_first + sr;
+            float rr, gg, bb;
+            eval_rgb_row_from_smem_dyn<SrcT, 68>(
+                src, smem_cb, smem_cr, sy, sx, W_in, s_col, j_min,
+                inv_224s, inv_219s, off_128s, off_16s, filt, rr, gg, bb);
+            smem_r[sr][s_col] = rr;
+            smem_g[sr][s_col] = gg;
+            smem_b[sr][s_col] = bb;
+        }
+    };
+
+    if (tx < n_sx) fill_rgb_col(tx);
+    if (tx + 64 < n_sx) fill_rgb_col(tx + 64);
+    __syncthreads();
+
+    // Stage 3: Exact 2D align_corners=False bilinear interpolation from SMEM RGB box.
+    const int x_out = bx * 64 + tx;
+    const float xf = fmaxf(__fmaf_rn(static_cast<float>(x_out) + 0.5f, scale_x, -0.5f), 0.0f);
+    int ux = static_cast<int>(xf);
+    if (ux > W_in - 1) ux = W_in - 1;
+    const int lx = (ux + 1 < W_in - 1) ? (ux + 1) : (W_in - 1);
+    const float fx = __fsub_rn(xf, static_cast<float>(ux));
+    const float one_m_fx = __fsub_rn(1.0f, fx);
+    const int ux_loc = ux - sx_first;
+    const int lx_loc = lx - sx_first;
+
+    const int py = by * 4 + ty;
+    const int r0 = 2 * py;
+    const int r1 = r0 + 1;
+
+    auto sample_2d_row = [&](int r, float& r_out, float& g_out, float& b_out) {
+        const float yf = fmaxf(__fmaf_rn(static_cast<float>(r) + 0.5f, scale_y, -0.5f), 0.0f);
+        int uy = static_cast<int>(yf);
+        if (uy > H_in - 1) uy = H_in - 1;
+        const int ly = (uy + 1 < H_in - 1) ? (uy + 1) : (H_in - 1);
+        const float fy = __fsub_rn(yf, static_cast<float>(uy));
+        const float one_m_fy = __fsub_rn(1.0f, fy);
+        const int uy_loc = uy - sy_first;
+        const int ly_loc = ly - sy_first;
+
+        const float r_u = __fmaf_rn(one_m_fx, smem_r[uy_loc][ux_loc], __fmul_rn(fx, smem_r[uy_loc][lx_loc]));
+        const float r_l = __fmaf_rn(one_m_fx, smem_r[ly_loc][ux_loc], __fmul_rn(fx, smem_r[ly_loc][lx_loc]));
+        r_out = __fmaf_rn(one_m_fy, r_u, __fmul_rn(fy, r_l));
+
+        const float g_u = __fmaf_rn(one_m_fx, smem_g[uy_loc][ux_loc], __fmul_rn(fx, smem_g[uy_loc][lx_loc]));
+        const float g_l = __fmaf_rn(one_m_fx, smem_g[ly_loc][ux_loc], __fmul_rn(fx, smem_g[ly_loc][lx_loc]));
+        g_out = __fmaf_rn(one_m_fy, g_u, __fmul_rn(fy, g_l));
+
+        const float b_u = __fmaf_rn(one_m_fx, smem_b[uy_loc][ux_loc], __fmul_rn(fx, smem_b[uy_loc][lx_loc]));
+        const float b_l = __fmaf_rn(one_m_fx, smem_b[ly_loc][ux_loc], __fmul_rn(fx, smem_b[ly_loc][lx_loc]));
+        b_out = __fmaf_rn(one_m_fy, b_u, __fmul_rn(fy, b_l));
+    };
+
+    float r_top, g_top, b_top, r_bot, g_bot, b_bot;
+    sample_2d_row(r0, r_top, g_top, b_top);
+    sample_2d_row(r1, r_bot, g_bot, b_bot);
+
+    store_endpoints_tile_dyn<PHASE16>(
+        full_out, half_out, norm_out, reinterpret_cast<__half*>(smem_cb),
+        r_top, g_top, b_top, r_bot, g_bot, b_bot,
+        H_pad, W_pad, bx, by, tx, ty, tid);
 }
 
 // ============================================================================
@@ -2190,6 +2682,125 @@ __declspec(dllexport) int32_t yuv_to_endpoints_1080p(
                 static_cast<__half*>(half_out),
                 static_cast<__half*>(norm_out),
                 scale_int, filt);
+        }
+    }
+    return static_cast<int32_t>(cudaGetLastError());
+}
+
+__declspec(dllexport) int32_t yuv_to_endpoints(
+    const void* src_yuv,
+    void* full_out,
+    void* half_out,
+    void* norm_out,
+    int32_t h_out,
+    int32_t w_out,
+    int32_t h_pad,
+    int32_t w_pad,
+    int32_t bits,
+    int32_t phase16,
+    const float* ux0_6,
+    const float* ux1_6,
+    const float* uy0_6,
+    const float* uy1_6,
+    void* cuda_stream) noexcept
+{
+    if (!src_yuv || !full_out || !half_out || !norm_out || !ux0_6 || !ux1_6 || !uy0_6 || !uy1_6) {
+        return static_cast<int32_t>(cudaErrorInvalidValue);
+    }
+    if (bits != 8 && bits != 10) {
+        return static_cast<int32_t>(cudaErrorInvalidValue);
+    }
+    if (h_out < 128 || w_out < 128 || (h_out & 1) != 0 || (w_out & 1) != 0) {
+        return static_cast<int32_t>(cudaErrorInvalidValue);
+    }
+    if (h_pad < h_out || w_pad < w_out || (h_pad & 7) != 0 || (w_pad & 63) != 0) {
+        return static_cast<int32_t>(cudaErrorInvalidValue);
+    }
+    if (h_out == 1080 && w_out == 1920 && h_pad == 1088 && w_pad == 1920) {
+        return yuv_to_endpoints_1080p(
+            src_yuv, full_out, half_out, norm_out, bits, phase16,
+            ux0_6, ux1_6, uy0_6, uy1_6, cuda_stream);
+    }
+
+    gmfss_prep::YuvFilter6 filt;
+    for (int k = 0; k < 6; ++k) {
+        filt.ux0[k] = ux0_6[k];
+        filt.ux1[k] = ux1_6[k];
+        filt.uy0[k] = uy0_6[k];
+        filt.uy1[k] = uy1_6[k];
+    }
+    const int32_t scale_int = 1 << (bits - 8);
+    const dim3 grid(w_pad / 64, h_pad / 8, 1);
+    const float scale_y = static_cast<float>(h_out) / static_cast<float>(h_pad);
+    cudaStream_t stream = static_cast<cudaStream_t>(cuda_stream);
+
+    if (w_out == w_pad) {
+        const bool same_h = (h_out == h_pad);
+        auto launch_1dy = [&](auto src_tag) {
+            using SrcT = decltype(src_tag);
+            if (phase16) {
+                if (same_h) {
+                    gmfss_prep::yuv1dy_to_endpoints_kernel<SrcT, true, true><<<grid, 256, 0, stream>>>(
+                        static_cast<const SrcT*>(src_yuv),
+                        static_cast<__half*>(full_out),
+                        static_cast<__half*>(half_out),
+                        static_cast<__half*>(norm_out),
+                        h_out, w_out, h_pad, scale_y, scale_int, filt);
+                } else {
+                    gmfss_prep::yuv1dy_to_endpoints_kernel<SrcT, true, false><<<grid, 256, 0, stream>>>(
+                        static_cast<const SrcT*>(src_yuv),
+                        static_cast<__half*>(full_out),
+                        static_cast<__half*>(half_out),
+                        static_cast<__half*>(norm_out),
+                        h_out, w_out, h_pad, scale_y, scale_int, filt);
+                }
+            } else {
+                if (same_h) {
+                    gmfss_prep::yuv1dy_to_endpoints_kernel<SrcT, false, true><<<grid, 256, 0, stream>>>(
+                        static_cast<const SrcT*>(src_yuv),
+                        static_cast<__half*>(full_out),
+                        static_cast<__half*>(half_out),
+                        static_cast<__half*>(norm_out),
+                        h_out, w_out, h_pad, scale_y, scale_int, filt);
+                } else {
+                    gmfss_prep::yuv1dy_to_endpoints_kernel<SrcT, false, false><<<grid, 256, 0, stream>>>(
+                        static_cast<const SrcT*>(src_yuv),
+                        static_cast<__half*>(full_out),
+                        static_cast<__half*>(half_out),
+                        static_cast<__half*>(norm_out),
+                        h_out, w_out, h_pad, scale_y, scale_int, filt);
+                }
+            }
+        };
+        if (bits == 8) {
+            launch_1dy(uint8_t{});
+        } else {
+            launch_1dy(uint16_t{});
+        }
+    } else {
+        const float scale_x = static_cast<float>(w_out) / static_cast<float>(w_pad);
+        auto launch_2d = [&](auto src_tag) {
+            using SrcT = decltype(src_tag);
+            if (phase16) {
+                gmfss_prep::yuv2d_to_endpoints_kernel<SrcT, true><<<grid, 256, 0, stream>>>(
+                    static_cast<const SrcT*>(src_yuv),
+                    static_cast<__half*>(full_out),
+                    static_cast<__half*>(half_out),
+                    static_cast<__half*>(norm_out),
+                    h_out, w_out, h_pad, w_pad, scale_y, scale_x, scale_int, filt);
+            } else {
+                gmfss_prep::yuv2d_to_endpoints_kernel<SrcT, false><<<grid, 256, 0, stream>>>(
+                    static_cast<const SrcT*>(src_yuv),
+                    static_cast<__half*>(full_out),
+                    static_cast<__half*>(half_out),
+                    static_cast<__half*>(norm_out),
+                    h_out, w_out, h_pad, w_pad, scale_y, scale_x, scale_int, filt);
+            }
+        };
+        if (bits == 8) {
+            launch_2d(uint8_t{});
+        } else {
+            launch_2d(uint16_t{});
         }
     }
     return static_cast<int32_t>(cudaGetLastError());

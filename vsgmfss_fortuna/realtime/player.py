@@ -1,11 +1,15 @@
-"""Player entry points sharing the Zero-TRT multi-factor native YUV interpolation adapter.
+"""Player entry points sharing the Zero-TRT multi-factor dynamic-resolution native YUV adapter.
 
 Supports:
 - 100% backward-compatible `desktop_clip(source, profile="native-kernel")` (2x default).
+- Dynamic any-resolution SM89 CUDA Graphs for ANY even `(W, H) >= (128, 128)` (480p, 720p,
+  1080p, 1440p, 4K, portrait, ultrawide — zero CPU pad/crop, zero RGB round-trip on
+  compatible YUV420P8/P10, exact `ceil64` Stock GMFSS geometry).
 - Multi-factor `2x / 3x (72fps) / 4x (96fps)` and rational (`factor_num/factor_den`,
   `fps_num/fps_den`, e.g. 23.976 -> 60fps) interpolation.
-- Fixed `> 1920x1080` (e.g. 1440p/4K) fallback via `PyTorchGMFSSBase` + compiled CUDA
-  `projection.dll` (zero legacy CuPy `compile_with_cache`, zero TRT, `weights_only=True`).
+- Safety fallback via `PyTorchGMFSSBase` + compiled CUDA `projection.dll` on non-SM89 GPUs,
+  missing DLLs, or odd/sub-128 dimensions (zero CuPy `compile_with_cache`, zero TRT,
+  zero Triton, `weights_only=True`).
 - Hardened YUV fallback: pre-RGB bit-exact pass-through on `t==0` & cut-held
   frames, per-`(matrix, range, chromaloc)` `FrameEval`, exact multi-factor SC flags,
   and exact `std.AssumeFPS` updating `_DurationNum/_DurationDen`.
@@ -61,7 +65,16 @@ def _rgb_fallback_clip(
     def _run_rgb_interp(
         rgb: vs.VideoNode, *, do_sc: bool, thresh: Optional[float]
     ) -> vs.VideoNode:
-        if rgb.width <= 1920 and rgb.height <= 1080 and (rgb.width, rgb.height) != (1920, 1080):
+        # Dynamic SM89 `native-kernel` handles ANY even resolution >= 128x128 directly
+        # without CPU AddBorders/Crop; odd/sub-128 or non-SM89 clips fall back cleanly
+        # to Zero-CuPy PyTorchGMFSSBase + projection.dll. Preserve legacy 1080p padding
+        # only for non-`native-kernel` legacy profiles (`fast`, `playback`, `native`).
+        if (
+            profile != "native-kernel"
+            and rgb.width <= 1920
+            and rgb.height <= 1080
+            and (rgb.width, rgb.height) != (1920, 1080)
+        ):
             dx, dy = 1920 - rgb.width, 1080 - rgb.height
             borders = dict(
                 left=dx // 2,
@@ -79,7 +92,6 @@ def _rgb_fallback_clip(
                 factor_den=factor_den,
             )
             return out.std.Crop(**borders)
-        # 1080p uses SM89 NativeMidpoint; >1920x1080 uses Zero-CuPy PyTorchGMFSSBase + projection.dll!
         return interpolate(
             rgb,
             profile=profile,

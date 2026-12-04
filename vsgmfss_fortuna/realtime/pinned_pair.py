@@ -1,6 +1,6 @@
 """Multi-factor CUDA Graph driver replaying GMFSS pairs between mapped pinned host buffers.
 
-Multi-Factor & Hardened CUDA-Graph Architecture:
+Multi-Factor Hardened Architecture:
 - `prepare[0..1]`, `shared[0..1]` (Motion + MetricNet ONCE per pair), and `k` sequential
   `synth[bank][j]` CUDA Graphs (for `k = 1, 2, 3, ...` midpoints `t_1..t_k` on ONE
   `graph_pool_handle()`, zero cross-`t` corruption, dynamic 4-byte `d_t` update for
@@ -8,7 +8,7 @@ Multi-Factor & Hardened CUDA-Graph Architecture:
 - Per-frame completion events `synth_events[bank][j]` allow the 1-worker AVX2 unpack
   thread to unpack midpoint `j` immediately while the GPU synthesizes midpoint `j+1`
   or prepares the next source pair on the alternate bank.
-- Concurrency & lifetime hardening:
+- Hardened runtime safety:
   * `_submit_lock` + single serialized compute stream with event bridging (`_bridge_enter`
     / `_bridge_exit`) and in-flight mapped-owner retention (`last_event`, `synchronize()`).
   * Zero-initialized device slots + non-destructive isolated-scratch lazy graph capture.
@@ -91,6 +91,8 @@ class PinnedPair:
         stream: Optional[torch.cuda.Stream] = None,
         copy_planes=None,
         piped: Optional[bool] = None,
+        height: Optional[int] = None,
+        width: Optional[int] = None,
     ):
         self.model = model
         self.decode = decode
@@ -102,6 +104,27 @@ class PinnedPair:
             self.bits = int(bits)
         else:
             self.bits = 8 if result.dtype == torch.uint8 else 10
+        if (height is None) != (width is None):
+            raise ValueError("PinnedPair requires both height and width or neither")
+        if height is not None and width is not None:
+            if (
+                isinstance(height, bool)
+                or isinstance(width, bool)
+                or not isinstance(height, int)
+                or not isinstance(width, int)
+                or height <= 0
+                or width <= 0
+                or (height % 2) != 0
+                or (width % 2) != 0
+            ):
+                raise ValueError(
+                    f"PinnedPair requires positive even (height, width), got ({height!r}, {width!r})"
+                )
+            self.height = height
+            self.width = width
+        else:
+            self.height = int(getattr(model, "height", 1080))
+            self.width = int(getattr(model, "width", 1920))
         self.max_k = max(1, int(max_k))
 
         self.device = getattr(model, "geometry_device", None)
@@ -305,8 +328,15 @@ class PinnedPair:
         return done_ev
 
     def validate_output_buffer(self, dest: torch.Tensor) -> tuple[bool, int]:
-        """Validate a 1080p YUV output buffer (CUDA or mapped pinned host)."""
-        return validate_yuv_output_buffer(dest, self.bits, self.device, verify_mapped=True)
+        """Validate a packed YUV output buffer (CUDA or mapped pinned host)."""
+        return validate_yuv_output_buffer(
+            dest,
+            self.bits,
+            self.device,
+            height=self.height,
+            width=self.width,
+            verify_mapped=True,
+        )
 
     def _verify_all_mapped_outputs(self) -> bool:
         """Verify all allocated pinned host output buffers are mapped-accessible on CUDA."""
@@ -317,7 +347,12 @@ class PinnedPair:
         for bank in range(2):
             for buf in self.batch_results[bank]:
                 is_pinned, _ = validate_yuv_output_buffer(
-                    buf, self.bits, self.device, verify_mapped=True
+                    buf,
+                    self.bits,
+                    self.device,
+                    height=self.height,
+                    width=self.width,
+                    verify_mapped=True,
                 )
                 if not is_pinned:
                     self.mapped_output_verified = False
@@ -499,7 +534,14 @@ class PinnedPair:
                 while len(self.batch_results[bank]) < needed_k:
                     buf = torch.empty_like(tmpl, pin_memory=True)
                     if self._use_direct_yuv or self.encode_pinned is not None:
-                        validate_yuv_output_buffer(buf, self.bits, self.device, verify_mapped=True)
+                        validate_yuv_output_buffer(
+                            buf,
+                            self.bits,
+                            self.device,
+                            height=self.height,
+                            width=self.width,
+                            verify_mapped=True,
+                        )
                     self.batch_results[bank].append(buf)
                     self.synth_events[bank].append(torch.cuda.Event(blocking=True))
                     self._d_t_slots[bank].append(

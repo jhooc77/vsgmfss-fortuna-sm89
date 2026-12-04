@@ -1,13 +1,14 @@
 """Multi-factor playback adapter for VapourSynth clips with 4:2:0 chroma.
 
 Supports 2x, 3x (72fps), 4x (96fps), and arbitrary rational frame rates
-(`factor_num/factor_den` or `fps_num/fps_den`, e.g. 23.976 -> 60fps) on 1080p
-YUV420P8 / YUV420P10 with:
+(`factor_num/factor_den` or `fps_num/fps_den`, e.g. 23.976 -> 60fps) on ANY even
+resolution >= 128x128 YUV420P8 / YUV420P10 natively on SM89 (zero CPU pad/crop,
+zero RGB round-trip, exact `ceil64` Stock GMFSS geometry) with:
 - Exact `std.AssumeFPS` updating `_DurationNum/_DurationDen` on all frames.
 - Exact multi-factor `_SceneChangePrev` (first frame after cut) and
   `_SceneChangeNext` (last frame before cut) CoW tagging.
 - Overlapped per-frame AVX2 unpack + lookahead H2D upload via `PinnedPair`.
-- Zero top-level TensorRT imports.
+- Zero top-level TensorRT/Triton/CuPy imports.
 """
 
 from __future__ import annotations
@@ -23,6 +24,18 @@ import torch
 import vapoursynth as vs
 
 from .color import to_rgb, to_yuv
+
+
+def supports_native_sm89_resolution(width: int, height: int) -> bool:
+    """Return True iff `(width, height)` is supported by dynamic SM89 CUDA synthesis."""
+    if (
+        isinstance(width, bool)
+        or isinstance(height, bool)
+        or not isinstance(width, int)
+        or not isinstance(height, int)
+    ):
+        return False
+    return width >= 128 and height >= 128 and (width % 2) == 0 and (height % 2) == 0
 
 
 def _compatible(frame: vs.VideoFrame) -> bool:
@@ -271,7 +284,7 @@ def _build_runtime(
             else:
                 from .faithful import LearnedGraph, make_learned_model
 
-                model = make_learned_model(profile)
+                model = make_learned_model(profile, height=h, width=w)
                 graph_cls = LearnedGraph
 
     input_dtype = getattr(model, "input_dtype", torch.float16)
@@ -306,13 +319,15 @@ def _build_runtime(
     result = torch.empty_like(staging[0], pin_memory=True)
     pair = None
     copy_planes = None
+    transfer_planes = None
     piped = False
 
     if native:
         from .pinned_pair import PinnedPair
-        from .plane_copy import load_copy
+        from .plane_copy import load_copy, transfer
 
         copy_planes = load_copy()
+        transfer_planes = transfer if copy_planes is not None else None
         piped = profile == "native-kernel" and lookahead and copy_planes is not None
         with torch.cuda.device(device), torch.cuda.stream(stream):
             pair = PinnedPair(
@@ -329,6 +344,8 @@ def _build_runtime(
                 stream=stream,
                 copy_planes=copy_planes,
                 piped=piped,
+                height=h,
+                width=w,
             )
 
     def _plane_views(buf: torch.Tensor):
@@ -345,9 +362,7 @@ def _build_runtime(
 
     def pack_frame(frame: vs.VideoFrame, host_slot: int) -> None:
         if copy_planes is not None:
-            from .plane_copy import transfer
-
-            transfer(copy_planes, staging_ptrs[host_slot], frame, False)
+            transfer_planes(copy_planes, staging_ptrs[host_slot], frame, False)
             return
         views = staging_views[host_slot]
         for c in range(3):
@@ -355,9 +370,7 @@ def _build_runtime(
 
     def unpack_frame(pinned_buf: torch.Tensor, out_frame: vs.VideoFrame) -> None:
         if copy_planes is not None:
-            from .plane_copy import transfer
-
-            transfer(copy_planes, int(pinned_buf.data_ptr()), out_frame, True)
+            transfer_planes(copy_planes, int(pinned_buf.data_ptr()), out_frame, True)
             return
         views = _plane_views(pinned_buf)
         for c in range(3):
@@ -694,9 +707,13 @@ def _fast_rational_clip(
         if pair is not None:
             with lock:
                 try:
+                    next_is_cut = (
+                        idx_cut_right >= 0
+                        and bool(f[idx_cut_right].props.get("_SceneChangeNext"))
+                    )
                     la_frame = (
                         f[idx_la]
-                        if (idx_la >= 0 and real_n + 2 < num_src)
+                        if (idx_la >= 0 and real_n + 2 < num_src and not next_is_cut)
                         else None
                     )
                     la_idx = real_n + 2 if la_frame is not None else -1
@@ -775,15 +792,28 @@ def interpolate_yuv(
     fps_den: Optional[int] = None,
     sc: bool = True,
 ) -> vs.VideoNode:
-    """Interpolate compatible 1080p YUV420P8/P10 frames on CUDA; fallback cleanly otherwise."""
+    """Interpolate compatible YUV420P8/P10 frames natively on CUDA; fallback cleanly otherwise.
+
+    - Exact `1920x1080` supports all realtime profiles (`native-kernel`, `native`,
+      `playback`, `fast`).
+    - Any even resolution `>= 128x128` (`supports_native_sm89_resolution`) on
+      `profile="native-kernel"` runs natively on SM89 CUDA Graphs (zero CPU pad/crop,
+      zero RGB round-trip, exact `ceil64` Stock GMFSS geometry) when Phase C SM89
+      DLLs and checkpoints are ready, falling back cleanly otherwise.
+    """
     factor_num, factor_den, out_fps, num_out = _resolve_rate(
         source, factor_num, factor_den, fps_num, fps_den
     )
     _validate_profile_rate(profile, factor_num, factor_den)
+    is_1080p = (source.width, source.height) == (1920, 1080)
+    dynamic_sm89_candidate = (
+        profile == "native-kernel"
+        and supports_native_sm89_resolution(source.width, source.height)
+    )
     if (
-        (source.width, source.height) != (1920, 1080)
-        or source.format is None
+        source.format is None
         or source.format.id not in (vs.YUV420P8, vs.YUV420P10)
+        or not (is_1080p or dynamic_sm89_candidate)
     ):
         return _apply_assume_fps(fallback(), out_fps)
     if len(source) == 1:
@@ -791,6 +821,21 @@ def interpolate_yuv(
 
     right = source[1:] + source[-1]
     setup = Lock()
+    # Never assume SM89 Phase C readiness at 1080p for profile="native-kernel":
+    # lazily verify GPU capability, DLLs, GridNet v2 ABI, and checkpoints so
+    # missing artifacts / non-SM89 GPUs fall back cleanly to Zero-TRT PyTorchGMFSSBase.
+    sm89_ready: Optional[bool] = None if profile == "native-kernel" else True
+
+    def _native_res_ready() -> bool:
+        nonlocal sm89_ready
+        if sm89_ready is not None:
+            return sm89_ready
+        with setup:
+            if sm89_ready is None:
+                from .faithful import phaseC_zero_trt_ready
+
+                sm89_ready = phaseC_zero_trt_ready(0)
+        return sm89_ready
 
     if factor_den == 1:
         cuts = _make_cuts_clip(source, sc=sc, threshold=threshold)
@@ -800,7 +845,7 @@ def interpolate_yuv(
         def _make_checked_mid(step_k: int) -> vs.VideoNode:
             def choose(n: int, f: list[vs.VideoFrame]) -> vs.VideoNode:
                 nonlocal fast_mids, legacy_mids
-                if _compatible(f[0]) and _compatible(f[1]):
+                if _compatible(f[0]) and _compatible(f[1]) and _native_res_ready():
                     with setup:
                         if fast_mids is None:
                             fast_mids = _fast_integer_mids(
@@ -837,7 +882,7 @@ def interpolate_yuv(
 
     def choose_rational(n: int, f: list[vs.VideoFrame]) -> vs.VideoNode:
         nonlocal fast_clip, legacy_clip
-        if _compatible(f[0]) and _compatible(f[1]):
+        if _compatible(f[0]) and _compatible(f[1]) and _native_res_ready():
             with setup:
                 if fast_clip is None:
                     fast_clip = _fast_rational_clip(

@@ -34,12 +34,12 @@ __device__ __forceinline__ uint32_t smem_u32(const void* ptr) {
 }
 
 __device__ __forceinline__ void cp_async_16(uint32_t smem_addr, const void* gmem_ptr) {
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(smem_addr), "l"(gmem_ptr));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(smem_addr), "l"(gmem_ptr) : "memory");
 }
 
 __device__ __forceinline__ void cp_async_16_pred(uint32_t smem_addr, const void* gmem_ptr, bool valid) {
     int src_size = valid ? 16 : 0;
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(smem_addr), "l"(gmem_ptr), "r"(src_size));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(smem_addr), "l"(gmem_ptr), "r"(src_size) : "memory");
 }
 
 __device__ __forceinline__ void cp_async_commit() {
@@ -1414,6 +1414,67 @@ __device__ __forceinline__ void folded_body_32x64(
     }
 }
 
+// Dedicated single-pointer in-place cross-attention bodies (zero __restrict__ aliasing UB!)
+__device__ __forceinline__ void folded_body_64_cross_inplace(
+    half* __restrict__ Q_Out, const half* __restrict__ K,
+    int stream, int other, int64_t off, int row0,
+    int64_t bo, int64_t bk,
+    int sk, int length, int valid_rows,
+    half smem[2][64 * 128], int tid, int warp_id, int lane
+) {
+    uint32_t buf0 = smem_u32(smem[0]);
+    uint32_t buf1 = smem_u32(smem[1]);
+    uint32_t q_reg[8][4];
+    float o_reg[16][4];
+
+    half* q_safe = Q_Out + stream * bo + off * 128;
+    half* q_tile = q_safe + static_cast<int64_t>(row0) * 128;
+    const half* k_base = K + other * bk + off * sk;
+    if (valid_rows >= 64) cp_load_full<64>(buf0, q_tile, 128, tid);
+    else cp_load_pred<64>(buf0, q_tile, 128, valid_rows, q_safe, tid);
+    if (length >= 64) cp_load_full<64>(buf1, k_base, sk, tid);
+    else cp_load_pred<64>(buf1, k_base, sk, length, k_base, tid);
+    cp_async_commit();
+    cp_async_wait<0>();
+    __syncthreads();
+    load_a_from_smem(q_reg, buf0, warp_id, lane);
+    __syncthreads();
+
+    float inv_l0, inv_l1;
+    attend_same_kv_64(q_reg, o_reg, inv_l0, inv_l1, k_base, sk, length, buf1, buf0, tid, lane);
+    __syncthreads();
+    store_o_to_smem_scaled(reinterpret_cast<uint32_t*>(smem[0]), o_reg, inv_l0, inv_l1, warp_id, lane);
+    __syncthreads();
+    store_smem_gmem<64>(q_tile, reinterpret_cast<const uint4*>(smem[0]), valid_rows, tid);
+}
+
+__device__ __forceinline__ void folded_body_32x64_cross_inplace(
+    half* __restrict__ Q_Out, const half* __restrict__ K,
+    int stream, int other, int off, int row0,
+    int64_t bo, int64_t bk,
+    int sk, int length, int valid_rows,
+    half smem[2][64 * 128], int tid, int warp_m, int warp_kv, int lane
+) {
+    uint32_t buf0 = smem_u32(smem[0]);
+    uint32_t buf1 = smem_u32(smem[1]);
+    uint32_t q_reg[8][4];
+
+    half* q_tile = Q_Out + stream * bo + static_cast<int64_t>(off + row0) * 128;
+    const half* k_base = K + other * bk + static_cast<int64_t>(off) * sk;
+    if (valid_rows >= 32) cp_load_full<32>(buf0, q_tile, 128, tid);
+    else cp_load_pred<32>(buf0, q_tile, 128, valid_rows, q_tile, tid);
+    if (length >= 64) cp_load_full<64>(buf1, k_base, sk, tid);
+    else cp_load_pred<64>(buf1, k_base, sk, length, K, tid);
+    cp_async_commit();
+    cp_async_wait<0>();
+    __syncthreads();
+    load_a_from_smem(q_reg, buf0, warp_m, lane);
+    __syncthreads();
+
+    attend_same_kv_32x64(q_reg, k_base, K, sk, length, smem, tid, warp_m, warp_kv, lane);
+    store_smem_gmem<32>(q_tile, reinterpret_cast<const uint4*>(smem[1]), valid_rows, tid);
+}
+
 // ============================================================================
 // Kernels: V3-A / V9 64x64 Uniform & Ragged (2 CTAs/SM, 32 KB static SMEM)
 // ============================================================================
@@ -1532,6 +1593,99 @@ kernel_folded_ragged_32x64(
     folded_body_32x64<CROSS, PAIRED>(
         Q, K, Out, Updated, W_q, W_merge, ln_scale, ln_bias, W_cross,
         stream, other, off, row0, bq, bk, bo, sq, sk, length, valid_rows, eps,
+        smem, tid, warp_id & 1, warp_id >> 1, lane
+    );
+}
+
+// Dedicated single-pointer in-place cross-attention kernels (no aliased __restrict__ Q/Out!)
+__global__ void __launch_bounds__(128, 2)
+kernel_folded_uniform_64_cross_inplace(
+    half* __restrict__ Q_Out, const half* __restrict__ K,
+    int streams, int win_len,
+    int64_t bo, int64_t bk, int sk
+) {
+    __shared__ alignas(128) half smem[2][64 * 128];
+    int row0 = blockIdx.x * 64, s_idx = blockIdx.y, win = blockIdx.z;
+    int stream = (streams == 4) ? (((s_idx & 1) << 1) + (s_idx >> 1)) : s_idx;
+    int other = (streams > 1) ? (stream ^ (streams >> 1)) : 0;
+    int valid_rows = min(64, win_len - row0);
+    if (valid_rows <= 0) return;
+
+    int64_t off = static_cast<int64_t>(win) * win_len;
+    folded_body_64_cross_inplace(
+        Q_Out, K, stream, other, off, row0, bo, bk, sk, win_len, valid_rows,
+        smem, threadIdx.x, threadIdx.x >> 5, threadIdx.x & 31
+    );
+}
+
+__global__ void __launch_bounds__(128, 2)
+kernel_folded_ragged_64_cross_inplace(
+    half* __restrict__ Q_Out, const half* __restrict__ K,
+    const int32_t* __restrict__ Meta,
+    int streams, int num_tiles,
+    int64_t bo, int64_t bk, int sk
+) {
+    __shared__ alignas(128) half smem[2][64 * 128];
+    int s_idx = blockIdx.x, tile_idx = blockIdx.y;
+    int stream = (streams == 4) ? (((s_idx & 1) << 1) + (s_idx >> 1)) : s_idx;
+    int other = (streams > 1) ? (stream ^ (streams >> 1)) : 0;
+
+    int off = Meta[tile_idx];
+    int length = Meta[num_tiles + tile_idx];
+    int row0 = Meta[2 * num_tiles + tile_idx];
+    int valid_rows = min(64, length - row0);
+    if (valid_rows <= 0) return;
+
+    folded_body_64_cross_inplace(
+        Q_Out, K, stream, other, static_cast<int64_t>(off), row0, bo, bk, sk, length, valid_rows,
+        smem, threadIdx.x, threadIdx.x >> 5, threadIdx.x & 31
+    );
+}
+
+__global__ void __launch_bounds__(128, 3)
+kernel_folded_uniform_32x64_cross_inplace(
+    half* __restrict__ Q_Out, const half* __restrict__ K,
+    int streams, int win_len,
+    int64_t bo, int64_t bk, int sk
+) {
+    __shared__ alignas(128) half smem[2][64 * 128];
+    int row0 = blockIdx.x * 32, s_idx = blockIdx.y, win = blockIdx.z;
+    int stream = (streams == 4) ? (((s_idx & 1) << 1) + (s_idx >> 1)) : s_idx;
+    int other = (streams > 1) ? (stream ^ (streams >> 1)) : 0;
+    int valid_rows = min(32, win_len - row0);
+    if (valid_rows <= 0) return;
+
+    int tid = threadIdx.x, warp_id = tid >> 5, lane = tid & 31;
+    int off = win * win_len;
+    folded_body_32x64_cross_inplace(
+        Q_Out, K, stream, other, off, row0, bo, bk, sk, win_len, valid_rows,
+        smem, tid, warp_id & 1, warp_id >> 1, lane
+    );
+}
+
+__global__ void __launch_bounds__(128, 3)
+kernel_folded_ragged_32x64_cross_inplace(
+    half* __restrict__ Q_Out, const half* __restrict__ K,
+    const int32_t* __restrict__ Meta,
+    int streams, int num_tiles,
+    int64_t bo, int64_t bk, int sk
+) {
+    __shared__ alignas(128) half smem[2][64 * 128];
+    int s_idx = blockIdx.x;
+    int tile_idx = blockIdx.y >> 1;
+    int half_idx = blockIdx.y & 1;
+    int stream = (streams == 4) ? (((s_idx & 1) << 1) + (s_idx >> 1)) : s_idx;
+    int other = (streams > 1) ? (stream ^ (streams >> 1)) : 0;
+
+    int off = Meta[tile_idx];
+    int length = Meta[num_tiles + tile_idx];
+    int row0 = Meta[2 * num_tiles + tile_idx] + half_idx * 32;
+    int valid_rows = min(32, length - row0);
+    if (valid_rows <= 0) return;
+
+    int tid = threadIdx.x, warp_id = tid >> 5, lane = tid & 31;
+    folded_body_32x64_cross_inplace(
+        Q_Out, K, stream, other, off, row0, bo, bk, sk, length, valid_rows,
         smem, tid, warp_id & 1, warp_id >> 1, lane
     );
 }
@@ -1722,10 +1876,12 @@ static void configure_attributes_once() {
         cfg_max_smem((const void*)kernel_folded_uniform_64<false, true, false>);
         cfg_max_smem((const void*)kernel_folded_uniform_64<true, false, false>);
         cfg_max_smem((const void*)kernel_folded_uniform_64<false, false, true>);
+        cfg_max_smem((const void*)kernel_folded_uniform_64_cross_inplace);
         cfg_max_smem((const void*)kernel_folded_ragged_64<false, false, false>);
         cfg_max_smem((const void*)kernel_folded_ragged_64<false, true, false>);
         cfg_max_smem((const void*)kernel_folded_ragged_64<true, false, false>);
         cfg_max_smem((const void*)kernel_folded_ragged_64<false, false, true>);
+        cfg_max_smem((const void*)kernel_folded_ragged_64_cross_inplace);
         cfg_max_smem((const void*)kernel_endpoint_64<true>);
         cfg_max_smem((const void*)kernel_endpoint_64<false>);
         cfg_max_smem((const void*)kernel_dense_tiled_64<true>);
@@ -1733,8 +1889,10 @@ static void configure_attributes_once() {
 
         cfg_max_smem((const void*)kernel_folded_uniform_32x64<false, false>);
         cfg_max_smem((const void*)kernel_folded_uniform_32x64<true, false>);
+        cfg_max_smem((const void*)kernel_folded_uniform_32x64_cross_inplace);
         cfg_max_smem((const void*)kernel_folded_ragged_32x64<false, false>);
         cfg_max_smem((const void*)kernel_folded_ragged_32x64<true, false>);
+        cfg_max_smem((const void*)kernel_folded_ragged_32x64_cross_inplace);
         cfg_max_smem((const void*)kernel_endpoint_32x64);
         cfg_max_smem((const void*)kernel_dense_tiled_32x64);
     });
@@ -1758,13 +1916,19 @@ FA2_API int fa2_folded_uniform(
 ) {
     configure_attributes_once();
     int sq32 = static_cast<int>(sq), sk32 = static_cast<int>(sk);
-    if (mode == 2 && !cross && !paired) {
+    if (mode == 2 && !cross) {
         dim3 grid((win_len + 63) / 64, streams, num_wins);
         kernel_folded_uniform_64<false, false, true><<<grid, 128, 0, stream>>>(
             (const half*)Q, (const half*)K, (half*)Out, (half*)Updated,
             (const half*)W_q, (const half*)W_merge, (const half*)ln_scale, (const half*)ln_bias, (const half*)W_cross,
             streams, win_len, bq, bk, bo, sq32, sk32, eps
         );
+        if (paired) {
+            // Race-free single-pointer in-place cross pass (zero __restrict__ aliasing UB; L2-resident!)
+            kernel_folded_uniform_64_cross_inplace<<<grid, 128, 0, stream>>>(
+                (half*)Out, (const half*)K, streams, win_len, bo, bk, sk32
+            );
+        }
     } else if (mode == 1) {
         dim3 grid((win_len + 31) / 32, streams, num_wins);
         if (cross) {
@@ -1780,11 +1944,9 @@ FA2_API int fa2_folded_uniform(
                 streams, win_len, bq, bk, bo, sq32, sk32, eps
             );
             if (paired) {
-                // Race-free in-place cross pass (each CTA exclusively owns its 32 rows of Out; L2-resident!)
-                kernel_folded_uniform_32x64<true, false><<<grid, 128, 0, stream>>>(
-                    (const half*)Out, (const half*)K, (half*)Out, (half*)Updated,
-                    nullptr, nullptr, nullptr, nullptr, nullptr,
-                    streams, win_len, bo, bk, bo, 128, sk32, eps
+                // Race-free single-pointer in-place cross pass (zero __restrict__ aliasing UB; L2-resident!)
+                kernel_folded_uniform_32x64_cross_inplace<<<grid, 128, 0, stream>>>(
+                    (half*)Out, (const half*)K, streams, win_len, bo, bk, sk32
                 );
             }
         }
@@ -1823,13 +1985,19 @@ FA2_API int fa2_folded_ragged(
 ) {
     configure_attributes_once();
     int sq32 = static_cast<int>(sq), sk32 = static_cast<int>(sk);
-    if (mode == 2 && !cross && !paired) {
+    if (mode == 2 && !cross) {
         dim3 grid(streams, num_tiles, 1);
         kernel_folded_ragged_64<false, false, true><<<grid, 128, 0, stream>>>(
             (const half*)Q, (const half*)K, (half*)Out, (half*)Updated, (const int32_t*)Meta,
             (const half*)W_q, (const half*)W_merge, (const half*)ln_scale, (const half*)ln_bias, (const half*)W_cross,
             streams, num_tiles, bq, bk, bo, sq32, sk32, eps
         );
+        if (paired) {
+            // Race-free single-pointer in-place cross pass (zero __restrict__ aliasing UB; L2-resident!)
+            kernel_folded_ragged_64_cross_inplace<<<grid, 128, 0, stream>>>(
+                (half*)Out, (const half*)K, (const int32_t*)Meta, streams, num_tiles, bo, bk, sk32
+            );
+        }
     } else if (mode == 1) {
         // Splits each 64-row tile from subwin_tiles_64 into two 32-row halves with zero extra metadata
         dim3 grid(streams, num_tiles * 2, 1);
@@ -1846,11 +2014,9 @@ FA2_API int fa2_folded_ragged(
                 streams, num_tiles, bq, bk, bo, sq32, sk32, eps
             );
             if (paired) {
-                // Race-free in-place cross pass (each CTA exclusively owns its 32 rows of Out; L2-resident!)
-                kernel_folded_ragged_32x64<true, false><<<grid, 128, 0, stream>>>(
-                    (const half*)Out, (const half*)K, (half*)Out, (half*)Updated, (const int32_t*)Meta,
-                    nullptr, nullptr, nullptr, nullptr, nullptr,
-                    streams, num_tiles, bo, bk, bo, 128, sk32, eps
+                // Race-free single-pointer in-place cross pass (zero __restrict__ aliasing UB; L2-resident!)
+                kernel_folded_ragged_32x64_cross_inplace<<<grid, 128, 0, stream>>>(
+                    (half*)Out, (const half*)K, (const int32_t*)Meta, streams, num_tiles, bo, bk, sk32
                 );
             }
         }

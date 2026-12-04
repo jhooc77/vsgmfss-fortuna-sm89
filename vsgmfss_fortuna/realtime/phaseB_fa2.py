@@ -40,7 +40,7 @@ def cuda_fa2_enabled():
     return True
 
 
-def _select_mode(splits, *, same_kv=True, paired=False):
+def _select_mode(splits, *, same_kv=True, paired=False, win_len=None):
     if not same_kv:
         return 0
     ov = os.environ.get("GMFSS_FA2_MODE", "").strip().lower()
@@ -48,13 +48,18 @@ def _select_mode(splits, *, same_kv=True, paired=False):
         return 0
     if ov == "32x64":
         return 1
-    if ov == "64x64_ldg" and not paired:
+    if ov == "64x64_ldg":
         return 2
     # Auto: 32x64 (3 CTAs/SM = 12w/SM) for Coarse single-pass (splits <= 2, not paired);
-    # 64x64 LDG.E.128.CONSTANT weights (mode=2) for Fine single-pass (splits > 2, not paired);
-    # 64x64 branchless (2 CTAs/SM = 8w/SM, single-kernel fused) for paired passes.
+    # 64x64 LDG.E.128.CONSTANT weights (mode=2) for Fine single-pass (splits > 2, not paired)
+    # and for smaller Fine paired windows (win_len <= 384, 2-kernel split <F,F,T> + dedicated
+    # single-pointer in-place cross kernel: bit-exact with mode=0, zero __restrict__ aliasing UB,
+    # faster on 720p, avoids SM89/CUDA13 monolithic paired graph-replay fault); larger paired
+    # windows (1080p/1440p/4K) stay on mode=0.
     if not paired:
         return 1 if splits <= 2 else 2
+    if splits > 2 and win_len is not None and win_len <= 384:
+        return 2
     return 0
 
 
@@ -244,8 +249,8 @@ def folded_uniform(query, target, layout, block, *, cross, paired=False):
             f"folded_uniform layout mismatch: splits={splits}, wh={layout.wh}, ww={layout.ww}, "
             f"query tokens={query.shape[1]}"
         )
-    mode = _select_mode(splits, paired=paired)
-    if mode == 2 and (cross or paired):
+    mode = _select_mode(splits, paired=paired, win_len=win_len)
+    if mode == 2 and cross:
         mode = 0
     if mode == 2 and not hasattr(block, "sm89_wq_ldg"):
         pack_fa2_weights_sm89(block)
@@ -294,8 +299,9 @@ def folded_ragged_layout(query, target, layout, block, *, cross, paired=False):
     if not _meta_ok(meta, query.device, total_tokens=query.shape[1]):
         raise ValueError("Invalid or out-of-bounds subwin_tiles_64 metadata for folded_ragged_layout")
     sa, ca = block.self_attn, block.cross_attn_ffn
-    mode = _select_mode(layout.splits, paired=paired)
-    if mode == 2 and (cross or paired):
+    win_len = int(layout.wh) * int(layout.ww)
+    mode = _select_mode(int(layout.splits), paired=paired, win_len=win_len)
+    if mode == 2 and cross:
         mode = 0
     if mode == 2 and not hasattr(block, "sm89_wq_ldg"):
         pack_fa2_weights_sm89(block)

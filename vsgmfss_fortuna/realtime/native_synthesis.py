@@ -40,6 +40,28 @@ _MAPPED_PTR_LOCK = Lock()
 _INFLIGHT_MAPPED_DESTS: deque[tuple[torch.cuda.Event, torch.Tensor]] = deque()
 
 
+def _ceil64(n: int) -> int:
+    return ((int(n) + 63) // 64) * 64
+
+
+def _validate_native_hw(height: int, width: int) -> tuple[int, int, int, int]:
+    """Validate dynamic SM89 output `(height, width)` -> `(h_out, w_out, h_pad, w_pad)`."""
+    if (
+        isinstance(height, bool)
+        or isinstance(width, bool)
+        or not isinstance(height, int)
+        or not isinstance(width, int)
+        or height < 128
+        or width < 128
+        or (height % 2) != 0
+        or (width % 2) != 0
+    ):
+        raise ValueError(
+            f"Native SM89 synthesis requires even dimensions >= 128x128, got {width}x{height}"
+        )
+    return height, width, _ceil64(height), _ceil64(width)
+
+
 def _retain_mapped_dest(dest: torch.Tensor, device: torch.device) -> None:
     """Keep a mapped pinned-host `dest` strongly alive until its GPU write event completes."""
     if not (isinstance(dest, torch.Tensor) and not dest.is_cuda and dest.is_pinned()):
@@ -140,21 +162,37 @@ def validate_yuv_output_buffer(
     bits: int,
     device: torch.device,
     *,
+    height: int = 1080,
+    width: int = 1920,
     verify_mapped: bool = True,
 ) -> tuple[bool, int]:
-    """Validate a 1080p YUV420P8/P10 output tensor (CUDA or mapped pinned host).
+    """Validate a packed YUV420P8/P10 output tensor (CUDA or mapped pinned host).
 
     Returns `(is_pinned_host, dev_ptr)`. Rejects wrong type, shape, dtype, contiguity,
     alignment (<16B), wrong CUDA device, or non-pinned/unmappable host memory.
     """
     if bits not in (8, 10):
         raise ValueError(f"Expected 8- or 10-bit YUV output, got bits={bits!r}")
+    if (
+        isinstance(height, bool)
+        or isinstance(width, bool)
+        or not isinstance(height, int)
+        or not isinstance(width, int)
+        or height <= 0
+        or width <= 0
+        or (height % 2) != 0
+        or (width % 2) != 0
+    ):
+        raise ValueError(
+            f"Expected positive even YUV output dimensions (height, width), got ({height!r}, {width!r})"
+        )
     if not isinstance(dest, torch.Tensor):
         raise ValueError(f"Expected torch.Tensor output buffer, got {type(dest).__name__}")
     expected_dtype = torch.uint8 if bits == 8 else torch.uint16
-    if dest.ndim != 1 or dest.shape != (_YUV_1080P_LEN,):
+    expected_len = (height * width * 3) // 2
+    if dest.ndim != 1 or dest.shape != (expected_len,):
         raise ValueError(
-            f"Expected 1D YUV output buffer of shape ({_YUV_1080P_LEN},), got {tuple(dest.shape)}"
+            f"Expected 1D YUV output buffer of shape ({expected_len},) for {width}x{height}, got {tuple(dest.shape)}"
         )
     if dest.dtype != expected_dtype:
         raise ValueError(
@@ -305,7 +343,11 @@ def _project_level(
     _, c, h, w = first.shape
     args = (first, second, flow0, flow1, metric0, metric1)
     if (
-        tuple(first.shape) not in ((1, 128, 272, 480), (1, 192, 136, 240))
+        first.ndim != 4
+        or first.shape[0] != 1
+        or c not in (128, 192)
+        or min(h, w) < 1
+        or 2 * c * h * w >= 2**31
         or first.shape != second.shape
         or first.dtype != torch.float16
         or second.dtype != first.dtype
@@ -374,10 +416,16 @@ def _project_level(
 
 
 def _pack_phase16_fallback(full):
-    x = full.view(1, 3, 544, 2, 960, 2).permute(0, 2, 4, 3, 5, 1)
-    out = torch.zeros((1, 544, 960, 4, 4), device=full.device, dtype=torch.float16)
-    out[..., :3] = x.reshape(1, 544, 960, 4, 3)
-    return out.reshape(1, 544, 960, 16).permute(0, 3, 1, 2)
+    _, c, h, w = full.shape
+    if c != 3 or (h % 2) != 0 or (w % 2) != 0:
+        raise ValueError(
+            f"Expected [1, 3, even_H, even_W] tensor for phase16 pack, got {tuple(full.shape)}"
+        )
+    h1, w1 = h // 2, w // 2
+    x = full.view(1, 3, h1, 2, w1, 2).permute(0, 2, 4, 3, 5, 1)
+    out = torch.zeros((1, h1, w1, 4, 4), device=full.device, dtype=torch.float16)
+    out[..., :3] = x.reshape(1, h1, w1, 4, 3)
+    return out.reshape(1, h1, w1, 16).permute(0, 3, 1, 2)
 
 
 def _motion_is_zero_trt(motion_engine) -> bool:
@@ -415,8 +463,23 @@ class NativeMidpoint(LearnedMidpoint):
         tuned=False,
         checkpoints: Optional[dict[str, Path]] = None,
         strict_phaseC: bool = False,
+        height: int = 1080,
+        width: int = 1920,
     ):
-        size = (1088, 1920)
+        h_out, w_out, h_pad, w_pad = _validate_native_hw(height, width)
+        h1, w1 = h_pad // 2, w_pad // 2
+        h2, w2 = h_pad // 4, w_pad // 4
+        h3, w3 = h_pad // 8, w_pad // 8
+        self.height = h_out
+        self.width = w_out
+        self.pad_height = h_pad
+        self.pad_width = w_pad
+        self.l1_size = (h1, w1)
+        self.l2_size = (h2, w2)
+        self.l3_size = (h3, w3)
+        self.yuv_len = (h_out * w_out * 3) // 2
+
+        size = (h_pad, w_pad)
         dev = torch.device("cuda", torch.cuda.current_device())
         root = Path(__file__).resolve().parent
         self._checkpoints = dict(checkpoints) if checkpoints is not None else {}
@@ -447,6 +510,8 @@ class NativeMidpoint(LearnedMidpoint):
                 feature_engine = PhaseBFeatureEngine(
                     weights_path=_ckpt("feat_base.pkl"),
                     device=dev,
+                    height=h1,
+                    width=w1,
                 )
             except (RuntimeError, ValueError, OSError, FileNotFoundError) as exc:
                 if strict_phaseC:
@@ -465,6 +530,8 @@ class NativeMidpoint(LearnedMidpoint):
                 metric = MetricL2Engine(
                     weights_path=_ckpt("metric_base.pkl"),
                     device=dev,
+                    height=h1,
+                    width=w1,
                 )
             except (RuntimeError, ValueError, OSError, FileNotFoundError) as exc:
                 if strict_phaseC:
@@ -483,6 +550,8 @@ class NativeMidpoint(LearnedMidpoint):
                 fusion_engine = PhaseCGridNetEngine(
                     weights_path=_ckpt("fusionnet_base.pkl"),
                     device=dev,
+                    height=h_out,
+                    width=w_out,
                 )
                 self.uses_phaseC_gridnet = True
             except (ImportError, RuntimeError, ValueError, OSError, FileNotFoundError) as exc:
@@ -565,11 +634,11 @@ class NativeMidpoint(LearnedMidpoint):
                             if (
                                 require_tail_dll
                                 and len(eng.outs) == 1
-                                and eng.outs[0][1] == (1, 64, 544, 960)
+                                and eng.outs[0][1] == (1, 64, h1, w1)
                             ):
                                 if eng.outs[0][2] != torch.channels_last:
                                     raise ValueError(
-                                        f"{cand} outputs (1,64,544,960) in non-HWC8 format ({eng.outs[0][2]})"
+                                        f"{cand} outputs (1,64,{h1},{w1}) in non-HWC8 format ({eng.outs[0][2]})"
                                     )
                                 if not has_tail_dll:
                                     raise RuntimeError(
@@ -600,6 +669,10 @@ class NativeMidpoint(LearnedMidpoint):
                         fusion_engine = None
 
         if metric is None:
+            if (h1, w1) != (544, 960):
+                raise RuntimeError(
+                    f"Legacy NativeMetric TRT fallback only supports 1920x1080, got {w_out}x{h_out}"
+                )
             from .native_metric import PLAN, NativeMetric
 
             if tuned:
@@ -622,12 +695,13 @@ class NativeMidpoint(LearnedMidpoint):
 
         super().__init__(
             size,
-            (544, 960),
+            (h1, w1),
             motion_engine,
             metric_engine=metric,
             fusion_stage=stage,
             feature_engine=feature_engine,
             fusion_engine=fusion_engine,
+            output_size=(h_out, w_out),
         )
         self.use_packed_scales = tuned and self.metric.use_fused_geometry
         self.geometry_device = self.metric.pixels.device
@@ -635,7 +709,7 @@ class NativeMidpoint(LearnedMidpoint):
         self.feature_phase16 = (
             feature_engine is not None
             and getattr(feature_engine, "ins", None) is not None
-            and feature_engine.ins[0][1] == (1, 16, 544, 960)
+            and feature_engine.ins[0][1] == (1, 16, h1, w1)
             and feature_engine.ins[0][2] == torch.channels_last
         )
         self.fusion_hwc8_image = (
@@ -643,7 +717,7 @@ class NativeMidpoint(LearnedMidpoint):
             or (
                 fusion_engine is not None
                 and getattr(fusion_engine, "ins", None) is not None
-                and fusion_engine.ins[0][1] == (1, 16, 544, 960)
+                and fusion_engine.ins[0][1] == (1, 16, h1, w1)
                 and fusion_engine.ins[0][2] == torch.channels_last
             )
         )
@@ -653,7 +727,7 @@ class NativeMidpoint(LearnedMidpoint):
                 fusion_engine is not None
                 and getattr(fusion_engine, "outs", None) is not None
                 and len(fusion_engine.outs) == 1
-                and fusion_engine.outs[0][1] == (1, 64, 544, 960)
+                and fusion_engine.outs[0][1] == (1, 64, h1, w1)
                 and fusion_engine.outs[0][2] == torch.channels_last
                 and has_tail_dll
             )
@@ -696,6 +770,8 @@ class NativeMidpoint(LearnedMidpoint):
                 kernel,
                 device=self.geometry_device,
                 checkpoint_path=self._resolve_ckpt("fusionnet_base.pkl"),
+                height=self.height,
+                width=self.width,
             )
         else:
             from functools import partial
@@ -744,13 +820,16 @@ class NativeMidpoint(LearnedMidpoint):
         return F.conv2d(x, last_w, last_b, padding=1)
 
     def prepare(self, source):
+        h_out, w_out = self.height, self.width
+        h_pad, w_pad = self.pad_height, self.pad_width
+        h1, w1 = self.l1_size
         normalized = None
         if isinstance(source, NativeEndpoints):
             full, rgb, normalized = source
-            if self.feature_phase16 and full.shape != (1, 16, 544, 960):
+            if self.feature_phase16 and full.shape != (1, 16, h1, w1):
                 full = _pack_phase16_fallback(full)
         elif (
-            source.shape == (1, 3, 1080, 1920)
+            source.shape == (1, 3, h_out, w_out)
             and source.dtype == torch.float32
             and source.is_contiguous()
             and source.device == self.geometry_device
@@ -761,8 +840,13 @@ class NativeMidpoint(LearnedMidpoint):
             else:
                 full, rgb = resize_endpoints(source)
         else:
-            full = linear(source.float().clamp(0, 1), (1088, 1920))
-            rgb = linear(full, (544, 960)).half()
+            clamped = source.float().clamp(0, 1)
+            full = (
+                clamped
+                if clamped.shape[-2:] == (h_pad, w_pad)
+                else linear(clamped, (h_pad, w_pad))
+            )
+            rgb = linear(full, (h1, w1)).half()
             full = full.half()
             if self.feature_phase16:
                 full = _pack_phase16_fallback(full)
@@ -783,6 +867,7 @@ class NativeMidpoint(LearnedMidpoint):
 
     def run_shared(self, a, b):
         """Execute t-independent Motion (GMFlow) + MetricNet ONCE per source pair."""
+        h1, w1 = self.l1_size
         if self.cache_first_block and len(a) == len(b) == 14:
             motion = self.flow.from_features((a[4], b[4]), (a[5], b[5]), (a[6:], b[6:]))
         elif self.cache_motion:
@@ -791,9 +876,9 @@ class NativeMidpoint(LearnedMidpoint):
             motion = self.flow(a[4], b[4])
         if isinstance(motion, (list, tuple)):
             motion = motion[0]
-        if motion.shape != (2, 2, 544, 960):
+        if motion.shape != (2, 2, h1, w1):
             raise ValueError(
-                "native synthesis requires full bidirectional GMFlow at 544x960"
+                f"native synthesis requires full bidirectional GMFlow at {h1}x{w1}, got {tuple(motion.shape)}"
             )
         forward, backward = motion.chunk(2)
         m0, m1 = self.metric(a[0], b[0], forward, backward)
@@ -843,28 +928,31 @@ class NativeMidpoint(LearnedMidpoint):
             raise ValueError("shared must be a 3-tuple (motion, m0, m1)")
         motion, m0, m1 = shared
         dev = self.geometry_device
+        h1, w1 = self.l1_size
+        h2, w2 = self.l2_size
+        h3, w3 = self.l3_size
         if (
             not isinstance(motion, torch.Tensor)
             or not motion.is_cuda
             or motion.device != dev
-            or motion.shape != (2, 2, 544, 960)
+            or motion.shape != (2, 2, h1, w1)
             or motion.dtype not in (torch.float16, torch.float32)
             or not motion.is_contiguous()
         ):
             raise ValueError(
-                "native synthesis requires contiguous FP16/FP32 CUDA motion of shape (2, 2, 544, 960)"
+                f"native synthesis requires contiguous FP16/FP32 CUDA motion of shape (2, 2, {h1}, {w1})"
             )
         for name, m in (("m0", m0), ("m1", m1)):
             if (
                 not isinstance(m, torch.Tensor)
                 or not m.is_cuda
                 or m.device != dev
-                or m.shape != (1, 1, 544, 960)
+                or m.shape != (1, 1, h1, w1)
                 or m.dtype not in (torch.float16, torch.float32)
                 or not m.is_contiguous()
             ):
                 raise ValueError(
-                    f"{name} must be a contiguous FP16/FP32 CUDA tensor of shape (1, 1, 544, 960) on {dev}"
+                    f"{name} must be a contiguous FP16/FP32 CUDA tensor of shape (1, 1, {h1}, {w1}) on {dev}"
                 )
         if m0.dtype != m1.dtype:
             raise ValueError(
@@ -873,10 +961,10 @@ class NativeMidpoint(LearnedMidpoint):
         if len(a) < 4 or len(b) < 4:
             raise ValueError("Prepared endpoints must contain at least (rgb, f1, f2, f3)")
         expected_shapes = (
-            (1, 3, 544, 960),
-            (1, 64, 544, 960),
-            (1, 128, 272, 480),
-            (1, 192, 136, 240),
+            (1, 3, h1, w1),
+            (1, 64, h1, w1),
+            (1, 128, h2, w2),
+            (1, 192, h3, w3),
         )
         for idx, exp_shape in enumerate(expected_shapes):
             ta, tb = a[idx], b[idx]
@@ -905,14 +993,20 @@ class NativeMidpoint(LearnedMidpoint):
         if dest is not None:
             if bits is None:
                 bits = 8 if dest.dtype == torch.uint8 else 10
-            dest_is_pinned, _ = validate_yuv_output_buffer(dest, bits, self.geometry_device)
+            dest_is_pinned, _ = validate_yuv_output_buffer(
+                dest,
+                bits,
+                self.geometry_device,
+                height=self.height,
+                width=self.width,
+            )
 
         if self.uses_phaseC_gridnet:
             if dest is not None or (bits is not None and self.raw_grid_output):
                 out_bits = int(bits) if bits is not None else (8 if dest.dtype == torch.uint8 else 10)
                 if dest is None:
                     dest = torch.empty(
-                        _YUV_1080P_LEN,
+                        self.yuv_len,
                         device=self.geometry_device,
                         dtype=torch.uint8 if out_bits == 8 else torch.uint16,
                     )
@@ -942,8 +1036,12 @@ class NativeMidpoint(LearnedMidpoint):
             )
             if self.raw_grid_output:
                 return tail_feat
-            result = self._run_rgb_tail_fallback(tail_feat)
-            return linear(result.clamp(0, 1), (1080, 1920))
+            result = self._run_rgb_tail_fallback(tail_feat).clamp(0, 1)
+            return (
+                result
+                if result.shape[-2:] == (self.height, self.width)
+                else linear(result, (self.height, self.width))
+            )
 
         # Legacy Phase B / TRT path (multi-factor enabled via projection_levels(..., t=t_val, d_t=d_t))
         work = scratch(a[0])
@@ -983,7 +1081,12 @@ class NativeMidpoint(LearnedMidpoint):
             return result
         if self.fusion_tail_fused:
             result = self._run_rgb_tail_fallback(result)
-        return linear(result.clamp(0, 1), (1080, 1920))
+        result = result.clamp(0, 1)
+        return (
+            result
+            if result.shape[-2:] == (self.height, self.width)
+            else linear(result, (self.height, self.width))
+        )
 
     def synthesize(
         self,
@@ -997,9 +1100,10 @@ class NativeMidpoint(LearnedMidpoint):
         kernel: str = "lanczos",
         d_t: Optional[torch.Tensor] = None,
     ):
-        if motion.shape != (2, 2, 544, 960):
+        h1, w1 = self.l1_size
+        if motion.shape != (2, 2, h1, w1):
             raise ValueError(
-                "native synthesis requires full bidirectional GMFlow at 544x960"
+                f"native synthesis requires full bidirectional GMFlow at {h1}x{w1}, got {tuple(motion.shape)}"
             )
         forward, backward = motion.chunk(2)
         m0, m1 = self.metric(a[0], b[0], forward, backward)

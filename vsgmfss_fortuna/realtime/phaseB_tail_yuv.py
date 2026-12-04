@@ -81,6 +81,27 @@ def _library() -> ctypes.CDLL:
         ptr, ptr, c_int, ctypes.POINTER(ctypes.c_float), ctypes.POINTER(ctypes.c_float), ptr,
     ]
     lib.tail_yuv_fused_stage2.restype = c_int
+
+    lib.tail_yuv_fused_run_hw.argtypes = [
+        ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr,
+        ptr, ptr, c_int, c_int,
+        ctypes.POINTER(ctypes.c_float), ctypes.POINTER(ctypes.c_float),
+        c_int, c_int, c_int, c_int, c_int, ptr,
+    ]
+    lib.tail_yuv_fused_run_hw.restype = c_int
+
+    lib.tail_yuv_fused_stage1_band_hw.argtypes = [
+        ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr,
+        ptr, ptr, c_int, c_int, c_int, c_int, c_int,
+        c_int, c_int, c_int, c_int, ptr,
+    ]
+    lib.tail_yuv_fused_stage1_band_hw.restype = c_int
+
+    lib.tail_yuv_fused_stage2_hw.argtypes = [
+        ptr, ptr, c_int, ctypes.POINTER(ctypes.c_float), ctypes.POINTER(ctypes.c_float),
+        c_int, c_int, ptr,
+    ]
+    lib.tail_yuv_fused_stage2_hw.restype = c_int
     return lib
 
 
@@ -368,36 +389,58 @@ def pack_tail_yuv(
     weights: Optional[TailWeightsGPU] = None,
     checkpoint_path: str | Path = DEFAULT_CHECKPOINT,
     b_row_mode: int = 0,
+    out_height: Optional[int] = None,
+    out_width: Optional[int] = None,
 ) -> torch.Tensor:
     """Drop-in replacement for pack_native_yuv consuming pre-tail HWC8 features.
 
-    Args:
-        tail_feat: [1, 64, 544, 960] FP16 channels_last (HWC8) CUDA tensor
-                   produced by /residual_model_tail/prefix/prefix.1/LeakyRelu.
-        bits: 8 (YUV420P8) or 10 (YUV420P10).
-        kernel: 'lanczos' or 'bicubic' (left-sited 12-tap BT.709 4:2:0).
-        dest: Optional contiguous 1D output buffer of length 1080*1920*3//2
-              on CUDA or in pinned host memory (direct mapped write).
-        workspace: Optional reusable (2, 1080, 1920) FP16 CUDA buffer (8.29 MB).
-        weights: Optional preloaded TailWeightsGPU (auto-cached if omitted).
-        b_row_mode: 0 -> B_ROW=30 (default), 1 -> B_ROW=36, 2 -> B_ROW=24, 3 -> B_ROW=45.
+    Supports arbitrary even output `(out_height, out_width) >= (128, 128)` with
+    `(fine_h, fine_w) = (2 * H1, 2 * W1)` and exact 2D `align_corners=False` bilinear.
+    Preserves the specialized 1080p (`1080x1920`, `W_OUT=120`) fast path bit-for-bit.
     """
     if (
         not isinstance(tail_feat, torch.Tensor)
-        or tail_feat.shape != (1, 64, 544, 960)
+        or tail_feat.ndim != 4
+        or tail_feat.shape[0] != 1
+        or tail_feat.shape[1] != 64
         or tail_feat.dtype != torch.float16
         or not tail_feat.is_cuda
         or not tail_feat.is_contiguous(memory_format=torch.channels_last)
     ):
         raise ValueError(
-            "Expected contiguous channels_last (HWC8) CUDA FP16 tensor of shape (1, 64, 544, 960)"
+            "Expected contiguous channels_last (HWC8) CUDA FP16 tensor of shape (1, 64, H1, W1)"
+        )
+    h1, w1 = int(tail_feat.shape[2]), int(tail_feat.shape[3])
+    if h1 < 64 or w1 < 64 or (h1 & 1) != 0 or (w1 & 1) != 0:
+        raise ValueError(f"Expected even H1, W1 >= 64 for tail_feat, got ({h1}, {w1})")
+    fine_h, fine_w = h1 * 2, w1 * 2
+    if out_height is None and out_width is None:
+        if (h1, w1) == (544, 960):
+            out_h, out_w = 1080, 1920
+        else:
+            out_h, out_w = fine_h, fine_w
+    elif out_height is None or out_width is None:
+        raise ValueError("Specify both out_height and out_width, or omit both")
+    else:
+        out_h, out_w = int(out_height), int(out_width)
+    if (
+        out_h < 128
+        or out_w < 128
+        or (out_h & 1) != 0
+        or (out_w & 1) != 0
+        or fine_h < out_h
+        or fine_w < out_w
+        or fine_w * 2 > out_w * 3
+    ):
+        raise ValueError(
+            f"Invalid output/fine geometry: out=({out_h}, {out_w}), fine=({fine_h}, {fine_w})"
         )
     if bits not in (8, 10):
         raise ValueError("Expected 8- or 10-bit output")
     if b_row_mode not in (0, 1, 2, 3):
         raise ValueError(f"Expected b_row_mode in (0, 1, 2, 3), got {b_row_mode}")
 
-    length = 1080 * 1920 * 3 // 2
+    length = out_h * out_w * 3 // 2
     dtype = torch.uint8 if bits == 8 else torch.uint16
     dev = tail_feat.device
 
@@ -419,7 +462,7 @@ def pack_tail_yuv(
             or dest.dtype != dtype
             or not dest.is_contiguous()
         ):
-            raise ValueError("Expected contiguous 1D YUV buffer of length 1080*1920*3//2")
+            raise ValueError(f"Expected contiguous 1D YUV buffer of length {length}")
         if dest.data_ptr() % 16 != 0:
             raise ValueError(
                 f"Expected 16-byte aligned YUV destination buffer for uint4 stores, got 0x{dest.data_ptr():x}"
@@ -434,16 +477,16 @@ def pack_tail_yuv(
             )
 
     if workspace is None:
-        chroma = torch.empty((2, 1080, 1920), device=dev, dtype=torch.float16)
+        chroma = torch.empty((2, out_h, out_w), device=dev, dtype=torch.float16)
     else:
         if (
             not isinstance(workspace, torch.Tensor)
-            or workspace.shape != (2, 1080, 1920)
+            or workspace.shape != (2, out_h, out_w)
             or workspace.dtype != torch.float16
             or workspace.device != dev
             or not workspace.is_contiguous()
         ):
-            raise ValueError("Expected contiguous CUDA FP16 workspace of shape (2, 1080, 1920)")
+            raise ValueError(f"Expected contiguous CUDA FP16 workspace of shape (2, {out_h}, {out_w})")
         if workspace.data_ptr() % 16 != 0:
             raise ValueError(
                 f"Expected 16-byte aligned CUDA FP16 workspace for uint4 stores, got 0x{workspace.data_ptr():x}"
@@ -463,29 +506,58 @@ def pack_tail_yuv(
             dest.record_stream(stream)
         w.record_stream(stream)
 
-        code = _library().tail_yuv_fused_run(
-            tail_feat.data_ptr(),
-            w.w_mid_mid.data_ptr(),
-            w.b_mid_mid.data_ptr(),
-            w.w_lo_mid.data_ptr(),
-            w.b_lo_mid.data_ptr(),
-            w.w_hi_mid.data_ptr(),
-            w.b_hi_mid.data_ptr(),
-            w.w_mid_lo.data_ptr(),
-            w.b_mid_lo.data_ptr(),
-            w.w_mid_hi.data_ptr(),
-            w.b_mid_hi.data_ptr(),
-            w.w_corners.data_ptr(),
-            w.b_corners.data_ptr(),
-            chroma.data_ptr(),
-            dest.data_ptr(),
-            dest_is_host_pinned,
-            bits,
-            dx_c,
-            dy_c,
-            b_row_mode,
-            stream.cuda_stream,
-        )
+        if (out_h, out_w, fine_h, fine_w) == (1080, 1920, 1088, 1920):
+            code = _library().tail_yuv_fused_run(
+                tail_feat.data_ptr(),
+                w.w_mid_mid.data_ptr(),
+                w.b_mid_mid.data_ptr(),
+                w.w_lo_mid.data_ptr(),
+                w.b_lo_mid.data_ptr(),
+                w.w_hi_mid.data_ptr(),
+                w.b_hi_mid.data_ptr(),
+                w.w_mid_lo.data_ptr(),
+                w.b_mid_lo.data_ptr(),
+                w.w_mid_hi.data_ptr(),
+                w.b_mid_hi.data_ptr(),
+                w.w_corners.data_ptr(),
+                w.b_corners.data_ptr(),
+                chroma.data_ptr(),
+                dest.data_ptr(),
+                dest_is_host_pinned,
+                bits,
+                dx_c,
+                dy_c,
+                b_row_mode,
+                stream.cuda_stream,
+            )
+        else:
+            code = _library().tail_yuv_fused_run_hw(
+                tail_feat.data_ptr(),
+                w.w_mid_mid.data_ptr(),
+                w.b_mid_mid.data_ptr(),
+                w.w_lo_mid.data_ptr(),
+                w.b_lo_mid.data_ptr(),
+                w.w_hi_mid.data_ptr(),
+                w.b_hi_mid.data_ptr(),
+                w.w_mid_lo.data_ptr(),
+                w.b_mid_lo.data_ptr(),
+                w.w_mid_hi.data_ptr(),
+                w.b_mid_hi.data_ptr(),
+                w.w_corners.data_ptr(),
+                w.b_corners.data_ptr(),
+                chroma.data_ptr(),
+                dest.data_ptr(),
+                dest_is_host_pinned,
+                bits,
+                dx_c,
+                dy_c,
+                b_row_mode,
+                out_h,
+                out_w,
+                fine_h,
+                fine_w,
+                stream.cuda_stream,
+            )
         if code != 0:
             raise RuntimeError(f"tail_yuv_fused_run failed with CUDA error {code}")
         if dest_is_host_pinned == 1 and not capturing:
@@ -504,13 +576,21 @@ class FusedTailYUV:
         device: str | torch.device = "cuda",
         checkpoint_path: str | Path = DEFAULT_CHECKPOINT,
         b_row_mode: int = 0,
+        height: int = 1080,
+        width: int = 1920,
     ):
+        self.height = int(height)
+        self.width = int(width)
+        if self.height < 128 or self.width < 128 or (self.height & 1) != 0 or (self.width & 1) != 0:
+            raise ValueError(
+                f"FusedTailYUV requires even output dims >= 128x128, got ({self.height}, {self.width})"
+            )
         self.bits = bits
         self.kernel = kernel
         self.device = torch.device(device)
         self.b_row_mode = b_row_mode
         self.weights = load_tail_weights(str(checkpoint_path), self.device)
-        self.workspace = torch.empty((2, 1080, 1920), device=self.device, dtype=torch.float16)
+        self.workspace = torch.empty((2, self.height, self.width), device=self.device, dtype=torch.float16)
         self._ws_lock = threading.Lock()
         self._ws_done_event = torch.cuda.Event(enable_timing=False)
         self._ws_event_recorded = False
@@ -531,6 +611,8 @@ class FusedTailYUV:
                     workspace=self.workspace,
                     weights=self.weights,
                     b_row_mode=self.b_row_mode,
+                    out_height=self.height,
+                    out_width=self.width,
                 )
             finally:
                 if not capturing:

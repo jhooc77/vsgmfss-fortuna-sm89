@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vsgmfss-fortuna-sm89"
-version = "3.0.0"
-description = "Pure SM89 CUDA real-time GMFSS Base VapourSynth engine for Ada Lovelace (Zero TensorRT, Zero Triton, multi-factor 2x/3x/4x & arbitrary FPS)"
+version = "3.1.0"
+description = "Pure SM89 CUDA dynamic any-resolution (480p-4K) real-time GMFSS Base VapourSynth engine for Ada Lovelace (Zero TensorRT, Zero Triton, Zero CuPy, multi-factor 2x/3x/4x & arbitrary FPS)"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.10"

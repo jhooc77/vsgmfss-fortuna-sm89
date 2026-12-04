@@ -17,6 +17,7 @@ from __future__ import annotations
 import ctypes
 from collections.abc import Mapping
 from functools import lru_cache
+import math
 from pathlib import Path
 
 import torch
@@ -201,6 +202,15 @@ def pack_conv3x3_out2(weight: torch.Tensor, name: str = "metric_out.1.weight") -
 class MetricL2Engine:
     """Drop-in L2-resident SM89 MetricNet engine matching NativeMetric's API."""
 
+    @staticmethod
+    def _default_num_bands(height: int, width: int) -> int:
+        """Select optimal L2-resident band count so ping-pong buffers fit <= 44.5 MiB."""
+        if (height, width) == (H_NATIVE, W_NATIVE):
+            return 3
+        raw_bytes = height * width * 128
+        bands = max(1, math.ceil(raw_bytes / (20 * 1024 * 1024)))
+        return min(bands, height)
+
     def __init__(
         self,
         weights_path: str | Path | None = None,
@@ -209,7 +219,7 @@ class MetricL2Engine:
         device: torch.device | str | None = None,
         height: int = H_NATIVE,
         width: int = W_NATIVE,
-        num_bands: int = 3,
+        num_bands: int | None = None,
     ) -> None:
         if device is None:
             self.device = torch.device("cuda", torch.cuda.current_device())
@@ -217,10 +227,26 @@ class MetricL2Engine:
             self.device = torch.empty(0, device=device).device
         if self.device.type != "cuda":
             raise ValueError(f"MetricL2Engine requires a CUDA device, got {self.device}")
+        if (
+            isinstance(height, bool)
+            or isinstance(width, bool)
+            or not isinstance(height, int)
+            or not isinstance(width, int)
+        ):
+            raise ValueError(f"Expected integer L1 dimensions (height, width), got ({height!r}, {width!r})")
         self.height = int(height)
         self.width = int(width)
-        self.num_bands = int(num_bands)
-        if self.height <= 0 or self.width <= 0 or self.num_bands < 1:
+        if self.height <= 0 or self.width <= 0:
+            raise ValueError(
+                f"Expected positive height/width, got height={self.height}, width={self.width}"
+            )
+        if num_bands is None:
+            self.num_bands = self._default_num_bands(self.height, self.width)
+        else:
+            if isinstance(num_bands, bool) or not isinstance(num_bands, int):
+                raise ValueError(f"Expected integer num_bands >= 1, got {num_bands!r}")
+            self.num_bands = int(num_bands)
+        if self.num_bands < 1:
             raise ValueError(
                 f"Expected positive height/width and num_bands>=1, "
                 f"got height={self.height}, width={self.width}, num_bands={self.num_bands}"

@@ -20,6 +20,7 @@ from .yuv import (
     _stretch_clip,
     _tag_t0_sc_clip,
     _validate_profile_rate,
+    supports_native_sm89_resolution,
 )
 
 
@@ -52,11 +53,13 @@ def interpolate(
 ) -> vs.VideoNode:
     """Interpolate planar RGBH or RGBS frames with GMFSS Base at integer or rational rates.
 
-    - 1920x1080 clips use the requested realtime profile (`native-kernel` Zero-TRT SM89,
-      `native`, `playback`, or `fast`).
-    - Non-1080p clips (including >1920x1080 such as 1440p/4K) use `PyTorchGMFSSBase`
-      backed by compiled CUDA `projection.dll` (zero CuPy `compile_with_cache`, zero TRT,
-      `weights_only=True`).
+    - On SM89 with `profile="native-kernel"`, ANY even resolution `>= 128x128` (480p,
+      720p, 1080p, 1440p, 4K, portrait, ultrawide) runs natively on Zero-TRT SM89
+      `NativeMidpoint(height=H, width=W)` using exact `ceil64` Stock GMFSS geometry.
+    - 1920x1080 clips also support legacy profiles (`native`, `playback`, `fast`).
+    - Non-SM89 GPUs, missing Phase C DLLs, odd/sub-128 dims, or legacy non-1080p clips
+      use `PyTorchGMFSSBase` backed by compiled CUDA `projection.dll` (zero CuPy
+      `compile_with_cache`, zero TRT, zero Triton, `weights_only=True`).
     - Reuses `run_shared()` (Motion + MetricNet) across all intermediate timesteps `t`
       of the same source pair, updates `_DurationNum/_DurationDen` via `std.AssumeFPS`,
       and tags exact multi-factor `_SceneChangePrev`/`_SceneChangeNext`.
@@ -80,24 +83,46 @@ def interpolate(
     dtype = torch.float16 if clip.format.id == vs.RGBH else torch.float32
     shape = (1, 3, clip.height, clip.width)
     is_1080p = (clip.width, clip.height) == (1920, 1080)
+    use_dynamic_sm89 = False
 
     with torch.cuda.device(device):
         stream = torch.cuda.Stream(device=device)
         with torch.cuda.stream(stream):
-            if not is_1080p:
-                from .faithful import PyTorchGMFSSBase
-
-                model = PyTorchGMFSSBase(clip.height, clip.width, device=device)
-            elif profile == "fast":
+            if is_1080p and profile == "fast":
                 from .model import Midpoint
 
                 model = Midpoint()
+            elif profile == "native-kernel":
+                from .faithful import (
+                    PyTorchGMFSSBase,
+                    make_learned_model,
+                    phaseC_zero_trt_ready,
+                )
+
+                if supports_native_sm89_resolution(
+                    clip.width, clip.height
+                ) and phaseC_zero_trt_ready(device):
+                    model = make_learned_model(
+                        profile, height=clip.height, width=clip.width
+                    )
+                    use_dynamic_sm89 = True
+                else:
+                    model = PyTorchGMFSSBase(clip.height, clip.width, device=device)
+            elif not is_1080p:
+                from .faithful import PyTorchGMFSSBase
+
+                model = PyTorchGMFSSBase(clip.height, clip.width, device=device)
             else:
                 from .faithful import make_learned_model
 
-                model = make_learned_model(profile)
+                model = make_learned_model(profile, height=1080, width=1920)
 
-    prep_dtype = torch.float32 if (is_1080p and dtype == torch.float32 and profile != "fast") else torch.float16
+    use_fp32_prep = (
+        dtype == torch.float32
+        and profile != "fast"
+        and (use_dynamic_sm89 or (is_1080p and profile != "native-kernel"))
+    )
+    prep_dtype = torch.float32 if use_fp32_prep else torch.float16
     staging = [torch.empty(shape, dtype=dtype, pin_memory=True) for _ in range(2)]
     result = torch.empty(shape, dtype=dtype, pin_memory=True)
     lock = Lock()

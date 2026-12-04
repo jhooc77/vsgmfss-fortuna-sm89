@@ -103,13 +103,13 @@ void conv1_phase16_kernel(
     const __half* __restrict__ w_in,
     const float* __restrict__ bias,
     __half* __restrict__ out,
+    int H_FULL,
+    int W_FULL,
     int y_out_lo,
     int y_out_hi,
     int y_out_base,
     float slope_out
 ) {
-    constexpr int H_FULL = 544;
-    constexpr int W_FULL = 960;
     constexpr int TH = 4;
     constexpr int TW = 32;
     constexpr int PW = 36;
@@ -301,8 +301,8 @@ void conv1_phase16_kernel(
             int ty = m >> 5;
             int tx = m & 31;
             int oy = oy_tile + ty;
-            if (oy < y_out_hi) {
-                int ox = ox_tile + tx;
+            int ox = ox_tile + tx;
+            if (oy < y_out_hi && ox < W_FULL) {
                 uint4 val = *reinterpret_cast<const uint4*>(smem_out + m * OUT_STRIDE + col_c);
                 *reinterpret_cast<uint4*>(out + ((oy - y_out_base) * W_FULL + ox) * BN + col_c) = val;
             }
@@ -545,8 +545,8 @@ void conv3x3_s1_bk32_halo_kernel(
         const int ty = m >> 4;
         const int tx = m & 15;
         const int oy = oy_tile + ty;
-        if (oy < y_out_hi) {
-            const int ox = ox_tile + tx;
+        const int ox = ox_tile + tx;
+        if (oy < y_out_hi && ox < W_DIM) {
             uint4 val = *reinterpret_cast<const uint4*>(smem_out + m * OUT_STRIDE + c_off);
             *reinterpret_cast<uint4*>(out + ((oy - y_out_base) * W_DIM + ox) * Co + co_base + c_off) = val;
         }
@@ -857,8 +857,8 @@ void conv3x3_s2_igemm_bk32_v10_kernel(
         const int ty = m >> LOG2_TW;
         const int tx = m & (TW - 1);
         const int oy = oy_tile + ty;
-        if (oy < y_out_hi) {
-            const int ox = ox_tile + tx;
+        const int ox = ox_tile + tx;
+        if (oy < y_out_hi && ox < W_out) {
             uint4 val = *reinterpret_cast<const uint4*>(smem_out + m * OUT_STRIDE + c_off);
             *reinterpret_cast<uint4*>(out + ((oy - y_out_base) * W_out + ox) * Co + n_base + c_off) = val;
         }
@@ -886,12 +886,25 @@ inline int div_up(int a, int b) { return (a + b - 1) / b; }
 
 static void launch_conv1(
     const __half* x, const __half* w, const float* b, __half* out,
+    int H1, int W1,
     int y_lo, int y_hi, int y_base, float s1_2, int /*tile_flags*/, cudaStream_t stream
 ) {
-    dim3 grid(960 / 96, div_up(y_hi - y_lo, 4), 1);
-    conv1_phase16_kernel<3, 2><<<grid, 128, SMEM_C1_DB, stream>>>(
-        x, w, b, out, y_lo, y_hi, y_base, s1_2
-    );
+    if ((W1 % 96) == 0) {
+        dim3 grid(W1 / 96, div_up(y_hi - y_lo, 4), 1);
+        conv1_phase16_kernel<3, 2><<<grid, 128, SMEM_C1_DB, stream>>>(
+            x, w, b, out, H1, W1, y_lo, y_hi, y_base, s1_2
+        );
+    } else if ((W1 % 64) == 0) {
+        dim3 grid(W1 / 64, div_up(y_hi - y_lo, 4), 1);
+        conv1_phase16_kernel<2, 2><<<grid, 128, SMEM_C1_DB, stream>>>(
+            x, w, b, out, H1, W1, y_lo, y_hi, y_base, s1_2
+        );
+    } else {
+        dim3 grid(div_up(W1, 32), div_up(y_hi - y_lo, 4), 1);
+        conv1_phase16_kernel<1, 3><<<grid, 128, SMEM_C1_TX1, stream>>>(
+            x, w, b, out, H1, W1, y_lo, y_hi, y_base, s1_2
+        );
+    }
 }
 
 static void launch_conv_s1(
@@ -900,7 +913,7 @@ static void launch_conv_s1(
     int y_lo, int y_hi, int y_in_base, int y_in_vlo, int y_in_vhi,
     int /*tile_flags*/, cudaStream_t stream
 ) {
-    dim3 grid(Co / 64, W_DIM / 16, div_up(y_hi - y_lo, 8));
+    dim3 grid(Co / 64, div_up(W_DIM, 16), div_up(y_hi - y_lo, 8));
     conv3x3_s1_bk32_halo_kernel<8, 64, 3><<<grid, 128, SMEM_S1_8x16_N64, stream>>>(
         x, w, b, out, W_DIM, Ci, Co, y_lo, y_hi, 0, y_in_base, y_in_vlo, y_in_vhi
     );
@@ -908,38 +921,42 @@ static void launch_conv_s1(
 
 static void launch_conv3(
     const __half* x, const __half* w, const float* b, __half* out,
+    int H1, int W1,
     int y_lo, int y_hi, int y_out_base, float s2_0, float s2_2,
     int /*tile_flags*/, cudaStream_t stream
 ) {
+    const int W2 = W1 / 2;
     const bool unit = (s2_0 >= 0.0f && s2_0 <= 1.0f);
     // Locked winner: 4x32 BN=64 2-stage 3-CTA/SM (24 KB SMEM, A=cg, W=ca -> L1 pure W!)
-    dim3 grid(128 / 64, 480 / 32, div_up(y_hi - y_lo, 4));
+    dim3 grid(128 / 64, div_up(W2, 32), div_up(y_hi - y_lo, 4));
     if (unit) {
         conv3x3_s2_igemm_bk32_v10_kernel<4, 32, 5, 64, 2, 2, 2, 3, true, true><<<grid, 128, SMEM_S2_128_64_S2, stream>>>(
-            x, w, b, out, 544, 960, 480, 64, 128, y_lo, y_hi, y_out_base, s2_0, s2_2
+            x, w, b, out, H1, W1, W2, 64, 128, y_lo, y_hi, y_out_base, s2_0, s2_2
         );
     } else {
         conv3x3_s2_igemm_bk32_v10_kernel<4, 32, 5, 64, 2, 2, 2, 3, false, true><<<grid, 128, SMEM_S2_128_64_S2, stream>>>(
-            x, w, b, out, 544, 960, 480, 64, 128, y_lo, y_hi, y_out_base, s2_0, s2_2
+            x, w, b, out, H1, W1, W2, 64, 128, y_lo, y_hi, y_out_base, s2_0, s2_2
         );
     }
 }
 
 static void launch_conv5(
     const __half* x, const __half* w, const float* b, __half* out,
+    int H2, int W2,
     int y_lo, int y_hi, int y_out_base, float s3_0, float s3_2,
     int /*tile_flags*/, cudaStream_t stream
 ) {
+    const int W3 = W2 / 2;
     const bool unit = (s3_0 >= 0.0f && s3_0 <= 1.0f);
     // Locked winner: 8x16 BN=64 2-stage 3-CTA/SM (24 KB SMEM, A=ca, W=ca!)
-    dim3 grid(192 / 64, 240 / 16, div_up(y_hi - y_lo, 8));
+    dim3 grid(192 / 64, div_up(W3, 16), div_up(y_hi - y_lo, 8));
     if (unit) {
         conv3x3_s2_igemm_bk32_v10_kernel<8, 16, 4, 64, 2, 2, 2, 3, true, false><<<grid, 128, SMEM_S2_128_64_S2, stream>>>(
-            x, w, b, out, 272, 480, 240, 128, 192, y_lo, y_hi, y_out_base, s3_0, s3_2
+            x, w, b, out, H2, W2, W3, 128, 192, y_lo, y_hi, y_out_base, s3_0, s3_2
         );
     } else {
         conv3x3_s2_igemm_bk32_v10_kernel<8, 16, 4, 64, 2, 2, 2, 3, false, false><<<grid, 128, SMEM_S2_128_64_S2, stream>>>(
-            x, w, b, out, 272, 480, 240, 128, 192, y_lo, y_hi, y_out_base, s3_0, s3_2
+            x, w, b, out, H2, W2, W3, 128, 192, y_lo, y_hi, y_out_base, s3_0, s3_2
         );
     }
 }
@@ -987,6 +1004,8 @@ __declspec(dllexport) int feature_l2_init(void) {
     };
     cudaError_t err = cudaSuccess;
     if ((err = set_max_smem(reinterpret_cast<const void*>(conv1_phase16_kernel<3, 2>), 40960)) != cudaSuccess) return static_cast<int>(err);
+    if ((err = set_max_smem(reinterpret_cast<const void*>(conv1_phase16_kernel<2, 2>), 40960)) != cudaSuccess) return static_cast<int>(err);
+    if ((err = set_max_smem(reinterpret_cast<const void*>(conv1_phase16_kernel<1, 3>), 32768)) != cudaSuccess) return static_cast<int>(err);
     if ((err = set_max_smem(reinterpret_cast<const void*>(conv3x3_s1_bk32_halo_kernel<8, 64, 3>), 49152)) != cudaSuccess) return static_cast<int>(err);
     if ((err = set_max_smem(reinterpret_cast<const void*>(conv3x3_s2_igemm_bk32_v10_kernel<4, 32, 5, 64, 2, 2, 2, 3, true, true>), 49152)) != cudaSuccess) return static_cast<int>(err);
     if ((err = set_max_smem(reinterpret_cast<const void*>(conv3x3_s2_igemm_bk32_v10_kernel<4, 32, 5, 64, 2, 2, 2, 3, false, true>), 49152)) != cudaSuccess) return static_cast<int>(err);
@@ -1007,25 +1026,224 @@ __declspec(dllexport) int feature_l2_query_occupancy(int* out_blocks_6) {
     return static_cast<int>(cudaSuccess);
 }
 
-__declspec(dllexport) size_t feature_l2_workspace_bytes(int num_bands, int mode) {
+__declspec(dllexport) size_t feature_l2_workspace_bytes_hw(int h1, int w1, int num_bands, int mode) {
+    if (h1 < 4 || w1 < 4 || (h1 % 4) != 0 || (w1 % 4) != 0) {
+        return 0;
+    }
+    const int h2 = h1 / 2;
+    const int w2 = w1 / 2;
+    const int h3 = h1 / 4;
+    const int w3 = w1 / 4;
+
     if (mode == 3 || num_bands <= 1) {
-        size_t a1 = align256(static_cast<size_t>(544) * 960 * 64 * 2);
-        size_t a2 = align256(static_cast<size_t>(272) * 480 * 128 * 2);
-        size_t a3 = align256(static_cast<size_t>(136) * 240 * 192 * 2);
+        size_t a1 = align256(static_cast<size_t>(h1) * w1 * 64 * 2);
+        size_t a2 = align256(static_cast<size_t>(h2) * w2 * 128 * 2);
+        size_t a3 = align256(static_cast<size_t>(h3) * w3 * 192 * 2);
         return a1 + a2 + a3;
     }
-    int b1 = 544 / num_bands;
-    int b2 = 272 / num_bands;
-    size_t a1 = align256(static_cast<size_t>(b1 + 2) * 960 * 64 * 2);
+    const int n4 = h1 / 4;
+    if (num_bands > n4) {
+        return 0;
+    }
+    const int base4 = n4 / num_bands;
+    const int rem4 = n4 % num_bands;
+    const int max_b1 = (base4 + (rem4 > 0 ? 1 : 0)) * 4;
+    const int max_b2 = max_b1 / 2;
+
+    size_t a1 = align256(static_cast<size_t>(max_b1 + 2) * w1 * 64 * 2);
     size_t a2 = (mode == 4)
-        ? align256(static_cast<size_t>(272) * 480 * 128 * 2)
-        : align256(static_cast<size_t>(b2 + 2) * 480 * 128 * 2);
-    size_t a3 = align256(static_cast<size_t>(136) * 240 * 192 * 2);
+        ? align256(static_cast<size_t>(h2) * w2 * 128 * 2)
+        : align256(static_cast<size_t>(max_b2 + 2) * w2 * 128 * 2);
+    size_t a3 = align256(static_cast<size_t>(h3) * w3 * 192 * 2);
     if (mode == 4) {
         size_t reg0 = (a1 > a3) ? a1 : a3;
         return reg0 + a2;
     }
+    if (mode == 0) {
+        size_t banded = a1 + a2;
+        return (banded > a3) ? banded : a3;
+    }
     return a1 + a2 + a3;
+}
+
+__declspec(dllexport) size_t feature_l2_workspace_bytes(int num_bands, int mode) {
+    return feature_l2_workspace_bytes_hw(544, 960, num_bands, mode);
+}
+
+__declspec(dllexport) int feature_l2_run_hw(
+    const void* x_phase16,
+    const FeatureL2Weights* w,
+    void* workspace,
+    void* out_level1,
+    void* out_level2,
+    void* out_level3,
+    int h1,
+    int w1,
+    int num_bands,
+    int mode,
+    int tile_flags,
+    void* cuda_stream
+) {
+    if (!x_phase16 || !w || !workspace || !out_level1 || !out_level2 || !out_level3) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if (h1 < 4 || w1 < 4 || (h1 % 4) != 0 || (w1 % 4) != 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if (mode < 0 || mode > 4) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+
+    const int h2 = h1 / 2;
+    const int w2 = w1 / 2;
+    const int h3 = h1 / 4;
+    const int w3 = w1 / 4;
+
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(cuda_stream);
+    const __half* x0 = reinterpret_cast<const __half*>(x_phase16);
+    __half* l1 = reinterpret_cast<__half*>(out_level1);
+    __half* l2 = reinterpret_cast<__half*>(out_level2);
+    __half* l3 = reinterpret_cast<__half*>(out_level3);
+
+    const __half* w1_p = reinterpret_cast<const __half*>(w->w1);
+    const __half* w2_p = reinterpret_cast<const __half*>(w->w2);
+    const __half* w3_p = reinterpret_cast<const __half*>(w->w3);
+    const __half* w4_p = reinterpret_cast<const __half*>(w->w4);
+    const __half* w5_p = reinterpret_cast<const __half*>(w->w5);
+    const __half* w6_p = reinterpret_cast<const __half*>(w->w6);
+
+    uint8_t* ws = reinterpret_cast<uint8_t*>(workspace);
+
+    if (mode == 3 || num_bands <= 1) {
+        size_t a1_bytes = align256(static_cast<size_t>(h1) * w1 * 64 * 2);
+        size_t a2_bytes = align256(static_cast<size_t>(h2) * w2 * 128 * 2);
+        __half* a1 = reinterpret_cast<__half*>(ws);
+        __half* a2 = reinterpret_cast<__half*>(ws + a1_bytes);
+        __half* a3 = reinterpret_cast<__half*>(ws + a1_bytes + a2_bytes);
+
+        launch_conv1(x0, w1_p, w->b1, a1, h1, w1, 0, h1, 0, w->s1_2, tile_flags, stream);
+        launch_conv_s1(a1, w2_p, w->b2, l1, w1, 64, 64, 0, h1, 0, 0, h1, tile_flags, stream);
+        launch_conv3(l1, w3_p, w->b3, a2, h1, w1, 0, h2, 0, w->s2_0, w->s2_2, tile_flags, stream);
+        launch_conv_s1(a2, w4_p, w->b4, l2, w2, 128, 128, 0, h2, 0, 0, h2, tile_flags, stream);
+        launch_conv5(l2, w5_p, w->b5, a3, h2, w2, 0, h3, 0, w->s3_0, w->s3_2, tile_flags, stream);
+        launch_conv_s1(a3, w6_p, w->b6, l3, w3, 192, 192, 0, h3, 0, 0, h3, tile_flags, stream);
+        return static_cast<int>(cudaGetLastError());
+    }
+
+    const int n4 = h1 / 4;
+    if (num_bands > n4) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+
+    const int base4 = n4 / num_bands;
+    const int rem4 = n4 % num_bands;
+    const int max_b1 = (base4 + (rem4 > 0 ? 1 : 0)) * 4;
+    const int max_b2 = max_b1 / 2;
+
+    if (mode == 4) {
+        size_t a1_bytes = align256(static_cast<size_t>(max_b1 + 2) * w1 * 64 * 2);
+        size_t a3_bytes = align256(static_cast<size_t>(h3) * w3 * 192 * 2);
+        size_t reg0 = (a1_bytes > a3_bytes) ? a1_bytes : a3_bytes;
+        __half* scratch_a1 = reinterpret_cast<__half*>(ws);
+        __half* scratch_a3 = reinterpret_cast<__half*>(ws);
+        __half* full_a2 = reinterpret_cast<__half*>(ws + reg0);
+
+        int cur_y1 = 0;
+        for (int b = 0; b < num_bands; ++b) {
+            const int bh1 = (base4 + (b < rem4 ? 1 : 0)) * 4;
+            const int y1_lo = cur_y1;
+            const int y1_hi = cur_y1 + bh1;
+            cur_y1 = y1_hi;
+
+            const int a1_lo = (y1_lo > 0) ? (y1_lo - 1) : 0;
+            const int a1_hi = (y1_hi < h1) ? (y1_hi + 1) : h1;
+            const int y2_lo = y1_lo / 2;
+            const int y2_hi = y1_hi / 2;
+
+            launch_conv1(x0, w1_p, w->b1, scratch_a1, h1, w1, a1_lo, a1_hi, a1_lo, w->s1_2, tile_flags, stream);
+            launch_conv_s1(scratch_a1, w2_p, w->b2, l1, w1, 64, 64, y1_lo, y1_hi, a1_lo, a1_lo, a1_hi, tile_flags, stream);
+            launch_conv3(l1, w3_p, w->b3, full_a2, h1, w1, y2_lo, y2_hi, 0, w->s2_0, w->s2_2, tile_flags, stream);
+        }
+        launch_conv_s1(full_a2, w4_p, w->b4, l2, w2, 128, 128, 0, h2, 0, 0, h2, tile_flags, stream);
+        launch_conv5(l2, w5_p, w->b5, scratch_a3, h2, w2, 0, h3, 0, w->s3_0, w->s3_2, tile_flags, stream);
+        launch_conv_s1(scratch_a3, w6_p, w->b6, l3, w3, 192, 192, 0, h3, 0, 0, h3, tile_flags, stream);
+        return static_cast<int>(cudaGetLastError());
+    }
+
+    const size_t a1_bytes = align256(static_cast<size_t>(max_b1 + 2) * w1 * 64 * 2);
+    const size_t a2_bytes = align256(static_cast<size_t>(max_b2 + 2) * w2 * 128 * 2);
+    __half* scratch_a1 = reinterpret_cast<__half*>(ws);
+    __half* scratch_a2 = reinterpret_cast<__half*>(ws + a1_bytes);
+    __half* scratch_a3 = (mode == 0)
+        ? reinterpret_cast<__half*>(ws)
+        : reinterpret_cast<__half*>(ws + a1_bytes + a2_bytes);
+
+    int prev_y3_hi = 0;
+    int prev_l3_hi = 0;
+    int cur_y1 = 0;
+
+    for (int b = 0; b < num_bands; ++b) {
+        const int bh1 = (base4 + (b < rem4 ? 1 : 0)) * 4;
+        const int bh2 = bh1 / 2;
+        const int y1_lo = cur_y1;
+        const int y1_hi = cur_y1 + bh1;
+        cur_y1 = y1_hi;
+
+        const int a1_lo = (y1_lo > 0) ? (y1_lo - 1) : 0;
+        const int a1_hi = (y1_hi < h1) ? (y1_hi + 1) : h1;
+
+        launch_conv1(x0, w1_p, w->b1, scratch_a1, h1, w1, a1_lo, a1_hi, a1_lo, w->s1_2, tile_flags, stream);
+        launch_conv_s1(scratch_a1, w2_p, w->b2, l1, w1, 64, 64, y1_lo, y1_hi, a1_lo, a1_lo, a1_hi, tile_flags, stream);
+
+        const int y2_lo = y1_lo / 2;
+        const int y2_hi = y1_hi / 2;
+        launch_conv3(l1, w3_p, w->b3, scratch_a2, h1, w1, y2_lo, y2_hi, y2_lo - 2, w->s2_0, w->s2_2, tile_flags, stream);
+
+        const int l2_lo = (b == 0) ? 0 : (y2_lo - 1);
+        const int l2_hi = (b == num_bands - 1) ? h2 : (y2_hi - 1);
+        const int a2_in_base = y2_lo - 2;
+        const int a2_vlo = (b == 0) ? 0 : (y2_lo - 2);
+        const int a2_vhi = y2_hi;
+        launch_conv_s1(scratch_a2, w4_p, w->b4, l2, w2, 128, 128, l2_lo, l2_hi, a2_in_base, a2_vlo, a2_vhi, tile_flags, stream);
+
+        if (b + 1 < num_bands) {
+            const size_t two_a2_rows_bytes = static_cast<size_t>(2) * w2 * 128 * 2;
+            cudaMemcpyAsync(
+                scratch_a2,
+                scratch_a2 + static_cast<size_t>(bh2) * w2 * 128,
+                two_a2_rows_bytes,
+                cudaMemcpyDeviceToDevice,
+                stream
+            );
+        }
+
+        if (mode == 1 || mode == 2) {
+            const int y3_lo = prev_y3_hi;
+            const int y3_hi = (b == num_bands - 1) ? h3 : (l2_hi / 2);
+            if (y3_hi > y3_lo) {
+                launch_conv5(l2, w5_p, w->b5, scratch_a3, h2, w2, y3_lo, y3_hi, 0, w->s3_0, w->s3_2, tile_flags, stream);
+            }
+            prev_y3_hi = y3_hi;
+
+            if (mode == 2) {
+                const int l3_lo = prev_l3_hi;
+                const int l3_hi = (b == num_bands - 1) ? h3 : (y3_hi - 1);
+                if (l3_hi > l3_lo) {
+                    launch_conv_s1(scratch_a3, w6_p, w->b6, l3, w3, 192, 192, l3_lo, l3_hi, 0, 0, y3_hi, tile_flags, stream);
+                }
+                prev_l3_hi = l3_hi;
+            }
+        }
+    }
+
+    if (mode == 0) {
+        launch_conv5(l2, w5_p, w->b5, scratch_a3, h2, w2, 0, h3, 0, w->s3_0, w->s3_2, tile_flags, stream);
+        launch_conv_s1(scratch_a3, w6_p, w->b6, l3, w3, 192, 192, 0, h3, 0, 0, h3, tile_flags, stream);
+    } else if (mode == 1) {
+        launch_conv_s1(scratch_a3, w6_p, w->b6, l3, w3, 192, 192, 0, h3, 0, 0, h3, tile_flags, stream);
+    }
+
+    return static_cast<int>(cudaGetLastError());
 }
 
 __declspec(dllexport) int feature_l2_run(
@@ -1040,140 +1258,10 @@ __declspec(dllexport) int feature_l2_run(
     int tile_flags,
     void* cuda_stream
 ) {
-    if (!x_phase16 || !w || !workspace || !out_level1 || !out_level2 || !out_level3) {
-        return static_cast<int>(cudaErrorInvalidValue);
-    }
-    cudaStream_t stream = reinterpret_cast<cudaStream_t>(cuda_stream);
-    const __half* x0 = reinterpret_cast<const __half*>(x_phase16);
-    __half* l1 = reinterpret_cast<__half*>(out_level1);
-    __half* l2 = reinterpret_cast<__half*>(out_level2);
-    __half* l3 = reinterpret_cast<__half*>(out_level3);
-
-    const __half* w1 = reinterpret_cast<const __half*>(w->w1);
-    const __half* w2 = reinterpret_cast<const __half*>(w->w2);
-    const __half* w3 = reinterpret_cast<const __half*>(w->w3);
-    const __half* w4 = reinterpret_cast<const __half*>(w->w4);
-    const __half* w5 = reinterpret_cast<const __half*>(w->w5);
-    const __half* w6 = reinterpret_cast<const __half*>(w->w6);
-
-    uint8_t* ws = reinterpret_cast<uint8_t*>(workspace);
-
-    if (mode == 3 || num_bands <= 1) {
-        size_t a1_bytes = align256(static_cast<size_t>(544) * 960 * 64 * 2);
-        size_t a2_bytes = align256(static_cast<size_t>(272) * 480 * 128 * 2);
-        __half* a1 = reinterpret_cast<__half*>(ws);
-        __half* a2 = reinterpret_cast<__half*>(ws + a1_bytes);
-        __half* a3 = reinterpret_cast<__half*>(ws + a1_bytes + a2_bytes);
-
-        launch_conv1(x0, w1, w->b1, a1, 0, 544, 0, w->s1_2, tile_flags, stream);
-        launch_conv_s1(a1, w2, w->b2, l1, 960, 64, 64, 0, 544, 0, 0, 544, tile_flags, stream);
-        launch_conv3(l1, w3, w->b3, a2, 0, 272, 0, w->s2_0, w->s2_2, tile_flags, stream);
-        launch_conv_s1(a2, w4, w->b4, l2, 480, 128, 128, 0, 272, 0, 0, 272, tile_flags, stream);
-        launch_conv5(l2, w5, w->b5, a3, 0, 136, 0, w->s3_0, w->s3_2, tile_flags, stream);
-        launch_conv_s1(a3, w6, w->b6, l3, 240, 192, 192, 0, 136, 0, 0, 136, tile_flags, stream);
-        return static_cast<int>(cudaGetLastError());
-    }
-
-    if (544 % num_bands != 0 || (544 / num_bands) % 4 != 0) {
-        return static_cast<int>(cudaErrorInvalidValue);
-    }
-
-    const int B1 = 544 / num_bands;
-    const int B2 = 272 / num_bands;
-
-    if (mode == 4) {
-        size_t a1_bytes = align256(static_cast<size_t>(B1 + 2) * 960 * 64 * 2);
-        size_t a3_bytes = align256(static_cast<size_t>(136) * 240 * 192 * 2);
-        size_t reg0 = (a1_bytes > a3_bytes) ? a1_bytes : a3_bytes;
-        __half* scratch_a1 = reinterpret_cast<__half*>(ws);
-        __half* scratch_a3 = reinterpret_cast<__half*>(ws);
-        __half* full_a2 = reinterpret_cast<__half*>(ws + reg0);
-
-        for (int b = 0; b < num_bands; ++b) {
-            const int y1_lo = b * B1;
-            const int y1_hi = (b + 1) * B1;
-            const int a1_lo = (y1_lo > 0) ? (y1_lo - 1) : 0;
-            const int a1_hi = (y1_hi < 544) ? (y1_hi + 1) : 544;
-            const int y2_lo = b * B2;
-            const int y2_hi = (b + 1) * B2;
-
-            launch_conv1(x0, w1, w->b1, scratch_a1, a1_lo, a1_hi, a1_lo, w->s1_2, tile_flags, stream);
-            launch_conv_s1(scratch_a1, w2, w->b2, l1, 960, 64, 64, y1_lo, y1_hi, a1_lo, a1_lo, a1_hi, tile_flags, stream);
-            launch_conv3(l1, w3, w->b3, full_a2, y2_lo, y2_hi, 0, w->s2_0, w->s2_2, tile_flags, stream);
-        }
-        launch_conv_s1(full_a2, w4, w->b4, l2, 480, 128, 128, 0, 272, 0, 0, 272, tile_flags, stream);
-        launch_conv5(l2, w5, w->b5, scratch_a3, 0, 136, 0, w->s3_0, w->s3_2, tile_flags, stream);
-        launch_conv_s1(scratch_a3, w6, w->b6, l3, 240, 192, 192, 0, 136, 0, 0, 136, tile_flags, stream);
-        return static_cast<int>(cudaGetLastError());
-    }
-
-    const size_t a1_bytes = align256(static_cast<size_t>(B1 + 2) * 960 * 64 * 2);
-    const size_t a2_bytes = align256(static_cast<size_t>(B2 + 2) * 480 * 128 * 2);
-    __half* scratch_a1 = reinterpret_cast<__half*>(ws);
-    __half* scratch_a2 = reinterpret_cast<__half*>(ws + a1_bytes);
-    __half* scratch_a3 = reinterpret_cast<__half*>(ws + a1_bytes + a2_bytes);
-
-    int prev_y3_hi = 0;
-    int prev_l3_hi = 0;
-
-    for (int b = 0; b < num_bands; ++b) {
-        const int y1_lo = b * B1;
-        const int y1_hi = (b + 1) * B1;
-        const int a1_lo = (y1_lo > 0) ? (y1_lo - 1) : 0;
-        const int a1_hi = (y1_hi < 544) ? (y1_hi + 1) : 544;
-
-        launch_conv1(x0, w1, w->b1, scratch_a1, a1_lo, a1_hi, a1_lo, w->s1_2, tile_flags, stream);
-        launch_conv_s1(scratch_a1, w2, w->b2, l1, 960, 64, 64, y1_lo, y1_hi, a1_lo, a1_lo, a1_hi, tile_flags, stream);
-
-        const int y2_lo = b * B2;
-        const int y2_hi = (b + 1) * B2;
-        launch_conv3(l1, w3, w->b3, scratch_a2, y2_lo, y2_hi, y2_lo - 2, w->s2_0, w->s2_2, tile_flags, stream);
-
-        const int l2_lo = (b == 0) ? 0 : (y2_lo - 1);
-        const int l2_hi = (b == num_bands - 1) ? 272 : (y2_hi - 1);
-        const int a2_in_base = y2_lo - 2;
-        const int a2_vlo = (b == 0) ? 0 : (y2_lo - 2);
-        const int a2_vhi = y2_hi;
-        launch_conv_s1(scratch_a2, w4, w->b4, l2, 480, 128, 128, l2_lo, l2_hi, a2_in_base, a2_vlo, a2_vhi, tile_flags, stream);
-
-        if (b + 1 < num_bands) {
-            constexpr size_t TWO_A2_ROWS_BYTES = static_cast<size_t>(2) * 480 * 128 * 2;
-            cudaMemcpyAsync(
-                scratch_a2,
-                scratch_a2 + static_cast<size_t>(B2) * 480 * 128,
-                TWO_A2_ROWS_BYTES,
-                cudaMemcpyDeviceToDevice,
-                stream
-            );
-        }
-
-        if (mode == 1 || mode == 2) {
-            const int y3_lo = prev_y3_hi;
-            const int y3_hi = (b == num_bands - 1) ? 136 : (l2_hi / 2);
-            if (y3_hi > y3_lo) {
-                launch_conv5(l2, w5, w->b5, scratch_a3, y3_lo, y3_hi, 0, w->s3_0, w->s3_2, tile_flags, stream);
-            }
-            prev_y3_hi = y3_hi;
-
-            if (mode == 2) {
-                const int l3_lo = prev_l3_hi;
-                const int l3_hi = (b == num_bands - 1) ? 136 : (y3_hi - 1);
-                if (l3_hi > l3_lo) {
-                    launch_conv_s1(scratch_a3, w6, w->b6, l3, 240, 192, 192, l3_lo, l3_hi, 0, 0, y3_hi, tile_flags, stream);
-                }
-                prev_l3_hi = l3_hi;
-            }
-        }
-    }
-
-    if (mode == 0) {
-        launch_conv5(l2, w5, w->b5, scratch_a3, 0, 136, 0, w->s3_0, w->s3_2, tile_flags, stream);
-        launch_conv_s1(scratch_a3, w6, w->b6, l3, 240, 192, 192, 0, 136, 0, 0, 136, tile_flags, stream);
-    } else if (mode == 1) {
-        launch_conv_s1(scratch_a3, w6, w->b6, l3, 240, 192, 192, 0, 136, 0, 0, 136, tile_flags, stream);
-    }
-
-    return static_cast<int>(cudaGetLastError());
+    return feature_l2_run_hw(
+        x_phase16, w, workspace, out_level1, out_level2, out_level3,
+        544, 960, num_bands, mode, tile_flags, cuda_stream
+    );
 }
 
 __declspec(dllexport) int feature_l2_run_layer(
@@ -1200,11 +1288,11 @@ __declspec(dllexport) int feature_l2_run_layer(
     __half* a3 = reinterpret_cast<__half*>(ws + a1_bytes + a2_bytes);
 
     switch (layer_id) {
-        case 1: launch_conv1(x0, (const __half*)w->w1, w->b1, a1, 0, 544, 0, w->s1_2, tile_flags, stream); break;
+        case 1: launch_conv1(x0, (const __half*)w->w1, w->b1, a1, 544, 960, 0, 544, 0, w->s1_2, tile_flags, stream); break;
         case 2: launch_conv_s1(a1, (const __half*)w->w2, w->b2, l1, 960, 64, 64, 0, 544, 0, 0, 544, tile_flags, stream); break;
-        case 3: launch_conv3(l1, (const __half*)w->w3, w->b3, a2, 0, 272, 0, w->s2_0, w->s2_2, tile_flags, stream); break;
+        case 3: launch_conv3(l1, (const __half*)w->w3, w->b3, a2, 544, 960, 0, 272, 0, w->s2_0, w->s2_2, tile_flags, stream); break;
         case 4: launch_conv_s1(a2, (const __half*)w->w4, w->b4, l2, 480, 128, 128, 0, 272, 0, 0, 272, tile_flags, stream); break;
-        case 5: launch_conv5(l2, (const __half*)w->w5, w->b5, a3, 0, 136, 0, w->s3_0, w->s3_2, tile_flags, stream); break;
+        case 5: launch_conv5(l2, (const __half*)w->w5, w->b5, a3, 272, 480, 0, 136, 0, w->s3_0, w->s3_2, tile_flags, stream); break;
         case 6: launch_conv_s1(a3, (const __half*)w->w6, w->b6, l3, 240, 192, 192, 0, 136, 0, 0, 136, tile_flags, stream); break;
         default: return static_cast<int>(cudaErrorInvalidValue);
     }

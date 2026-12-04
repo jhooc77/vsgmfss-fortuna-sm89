@@ -88,18 +88,30 @@ def validate_module_fp16_weights(module: torch.nn.Module, prefix: str = "") -> N
 
 
 def resolve_phaseC_artifacts() -> dict[str, Path]:
-    """Verify all SM89 Phase C DLLs exist and resolve all required checkpoints once."""
+    """Verify all SM89 Phase C DLLs, GridNet v2 ABI, and required checkpoints once."""
     root = Path(__file__).resolve().parent
     missing = [dll for dll in _PHASEC_REQUIRED_DLLS if not (root / dll).is_file()]
     if missing:
         raise FileNotFoundError(
             f"Missing required SM89 Phase C DLL(s) in {root}: {', '.join(missing)}"
         )
+    try:
+        from .phaseC_gridnet import gridnet_abi_ready
+    except (ImportError, OSError) as exc:
+        raise RuntimeError(
+            f"Failed to import GridNet v2 ABI probe from phaseC_gridnet: {exc}"
+        ) from exc
+    if not gridnet_abi_ready():
+        raise RuntimeError(
+            "gridnet_l2_engine.dll failed Phase C GridNet v2 ABI handshake "
+            "(requires gridnet_l2_abi_version() == 2, matching GridNetWorkspaceV2 size, "
+            "and all required _v2 exports)"
+        )
     return {ckpt: resolve_checkpoint(ckpt) for ckpt in _REQUIRED_CHECKPOINTS}
 
 
 def phaseC_zero_trt_ready(device: Optional[torch.device | int] = None) -> bool:
-    """Return True iff SM89 Phase C Zero-TRT DLLs and `.pkl` checkpoints are all present."""
+    """Return True iff SM89 Phase C Zero-TRT DLLs (valid v2 ABI) and `.pkl` checkpoints are ready."""
     if not torch.cuda.is_available():
         return False
     dev = torch.cuda.current_device() if device is None else device
@@ -107,7 +119,7 @@ def phaseC_zero_trt_ready(device: Optional[torch.device | int] = None) -> bool:
         return False
     try:
         resolve_phaseC_artifacts()
-    except FileNotFoundError:
+    except (FileNotFoundError, RuntimeError, OSError):
         return False
     return True
 
@@ -148,7 +160,9 @@ class LearnedMidpoint:
 
     def prepare(self, source):
         # The stock player resamples to a multiple of 64 before feature extraction.
-        full = linear(source.clamp(0, 1), (1088, 1920))
+        pad_h = ((self.output_size[0] + 63) // 64) * 64
+        pad_w = ((self.output_size[1] + 63) // 64) * 64
+        full = linear(source.clamp(0, 1), (pad_h, pad_w))
         if self.antialias:
             image = (
                 F.interpolate(
@@ -157,9 +171,9 @@ class LearnedMidpoint:
                 .clamp_(0, 1)
                 .half()
             )
-            motion = linear(linear(full, (544, 960)), self.motion_size)
+            motion = linear(linear(full, (pad_h // 2, pad_w // 2)), self.motion_size)
         else:
-            image = full if self.size == (1088, 1920) else linear(full, self.size)
+            image = full if self.size == (pad_h, pad_w) else linear(full, self.size)
             motion = None
         rgb = linear(image, (self.size[0] // 2, self.size[1] // 2))
         if motion is None:
@@ -465,24 +479,53 @@ class LearnedGraph:
         return self.output
 
 
-def make_learned_model(profile):
-    device = torch.cuda.current_device()
-    if profile == "native-kernel" and phaseC_zero_trt_ready(device):
-        from .folded_flow import FoldedFlow
-        from .native_synthesis import NativeMidpoint
-
-        # Resolve all required DLLs & checkpoints ONCE and pass resolved paths to every constructor.
-        artifacts = resolve_phaseC_artifacts()
-        flow_dir = artifacts["flownet.pkl"].parent
-        return NativeMidpoint(
-            FoldedFlow(flow_dir, device),
-            tuned=True,
-            checkpoints=artifacts,
-            strict_phaseC=True,
+def make_learned_model(profile, *, height: int = 1080, width: int = 1920):
+    if (
+        isinstance(height, bool)
+        or isinstance(width, bool)
+        or not isinstance(height, int)
+        or not isinstance(width, int)
+        or height <= 0
+        or width <= 0
+    ):
+        raise ValueError(
+            f"Expected positive integer (height, width), got ({height!r}, {width!r})"
         )
+    if profile not in ("native", "native-kernel", "playback"):
+        raise ValueError(f"Unknown GMFSS Base playback profile {profile!r}")
 
-    if profile in ("native", "native-kernel"):
-        # Legacy TRT fallback when Phase C SM89 DLLs are unavailable or on non-SM89 GPUs.
+    device = torch.cuda.current_device()
+    dynamic_even_ok = (
+        height >= 128 and width >= 128 and (height % 2) == 0 and (width % 2) == 0
+    )
+    if profile == "native-kernel":
+        if dynamic_even_ok and phaseC_zero_trt_ready(device):
+            from .folded_flow import FoldedFlow
+            from .native_synthesis import NativeMidpoint
+
+            h_pad = ((height + 63) // 64) * 64
+            w_pad = ((width + 63) // 64) * 64
+            l1_size = (h_pad // 2, w_pad // 2)
+            # Resolve all required DLLs, GridNet v2 ABI, & checkpoints ONCE.
+            artifacts = resolve_phaseC_artifacts()
+            flow_dir = artifacts["flownet.pkl"].parent
+            return NativeMidpoint(
+                FoldedFlow(flow_dir, device, size=l1_size),
+                tuned=True,
+                checkpoints=artifacts,
+                strict_phaseC=True,
+                height=height,
+                width=width,
+            )
+        # Consistent Zero-TRT fallback when SM89 Phase C readiness fails (both 1080p
+        # and non-1080p, as well as odd/sub-128 dimensions).
+        return PyTorchGMFSSBase(height, width, device=device)
+
+    if (height, width) != (1080, 1920):
+        return PyTorchGMFSSBase(height, width, device=device)
+
+    if profile == "native":
+        # Legacy TRT fallback for profile="native" on 1080p.
         cache = None
         try:
             from .build import cache_dir
@@ -517,21 +560,14 @@ def make_learned_model(profile):
                 from .native_flow import NativeFlow
                 from .native_synthesis import NativeMidpoint
 
-                if (
-                    profile == "native-kernel"
-                    and torch.cuda.get_device_capability(device) == (8, 9)
-                ):
-                    from .folded_flow import FoldedFlow
-
-                    return NativeMidpoint(FoldedFlow(cache, device), tuned=True)
-                return NativeMidpoint(NativeFlow(cache, device))
+                return NativeMidpoint(
+                    NativeFlow(cache, device), height=1080, width=1920
+                )
 
         from .full_flow import FullFlow
 
         return LearnedMidpoint((1088, 1920), (544, 960), FullFlow(device=device))
 
-    if profile != "playback":
-        raise ValueError(f"Unknown GMFSS Base playback profile {profile!r}")
     from .full_flow import FullFlow
 
     motion_size = (320, 576)

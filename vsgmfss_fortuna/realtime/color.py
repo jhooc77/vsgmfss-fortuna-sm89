@@ -1,10 +1,11 @@
 """Progressive, limited-range BT.709 4:2:0 conversion with left-sited Lanczos3 chroma.
 
-Phase C Track 3: 1080p ``NATIVE_PHASE16`` / ``NATIVE_RGB`` dispatches to the
-single-kernel Zero-Triton SM89 CUDA ``yuv_to_endpoints_1080p`` kernel in
-``encoder_l2_engine.dll`` (eliminating the 8.29 MB intermediate buffer and all
-Triton prep launches in steady-state playback). Triton kernels are lazily
-imported only for non-1080p, ``to_yuv``, or legacy fallback callers.
+Phase C Full Dynamic Any-Resolution SM89: ``NATIVE_PHASE16`` / ``NATIVE_RGB``
+dispatches to the single-kernel Zero-Triton SM89 CUDA ``yuv_to_endpoints`` /
+``yuv_to_endpoints_1080p`` kernels in ``encoder_l2_engine.dll`` for ANY even
+``(h, w) >= (128, 128)`` (eliminating the intermediate HBM buffer and all Triton
+prep launches in steady-state playback across 480p-4K). Triton kernels are lazily
+imported only for unsupported bit depths, ``to_yuv``, or legacy fallback callers.
 """
 
 from __future__ import annotations
@@ -401,24 +402,32 @@ def _validate_packed_yuv(packed: torch.Tensor, h: int, w: int, bits: int, kernel
 def to_rgb(packed, h, w, bits, kernel="lanczos", *, dtype=torch.float16):
     h, w, bits = _validate_packed_yuv(packed, h, w, bits, kernel)
     if dtype in (NATIVE_RGB, NATIVE_PHASE16):
-        if (h, w) == (1080, 1920):
+        if h >= 128 and w >= 128:
+            h_pad = ((h + 63) // 64) * 64
+            w_pad = ((w + 63) // 64) * 64
+            l1_h = h_pad // 2
+            l1_w = w_pad // 2
             phase16 = dtype == NATIVE_PHASE16
-            if phase16:
-                full = torch.empty(
-                    (1, 16, 544, 960),
-                    device=packed.device,
-                    dtype=torch.float16,
-                    memory_format=torch.channels_last,
-                )
-            else:
-                full = torch.empty(
-                    (1, 3, 1088, 1920), device=packed.device, dtype=torch.float16
-                )
-            half = torch.empty((1, 3, 544, 960), device=packed.device, dtype=torch.float16)
-            norm = torch.empty((1, 544, 960, 3), device=packed.device, dtype=torch.float16)
 
             lib = _get_cuda_lib() if (bits in (8, 10) and kernel in _CUDA_FILTERS) else None
-            if lib is not None:
+            use_1080p_fast = (h, w) == (1080, 1920)
+            can_cuda = lib is not None and (use_1080p_fast or hasattr(lib, "yuv_to_endpoints"))
+
+            if can_cuda:
+                if phase16:
+                    full = torch.empty(
+                        (1, 16, l1_h, l1_w),
+                        device=packed.device,
+                        dtype=torch.float16,
+                        memory_format=torch.channels_last,
+                    )
+                else:
+                    full = torch.empty(
+                        (1, 3, h_pad, w_pad), device=packed.device, dtype=torch.float16
+                    )
+                half = torch.empty((1, 3, l1_h, l1_w), device=packed.device, dtype=torch.float16)
+                norm = torch.empty((1, l1_h, l1_w, 3), device=packed.device, dtype=torch.float16)
+
                 ux0, ux1, uy0, uy1 = _CUDA_FILTERS[kernel]
                 with torch.cuda.device(packed.device):
                     stream = torch.cuda.current_stream(packed.device)
@@ -426,45 +435,80 @@ def to_rgb(packed, h, w, bits, kernel="lanczos", *, dtype=torch.float16):
                     full.record_stream(stream)
                     half.record_stream(stream)
                     norm.record_stream(stream)
-                    err = lib.yuv_to_endpoints_1080p(
-                        packed.data_ptr(),
-                        full.data_ptr(),
-                        half.data_ptr(),
-                        norm.data_ptr(),
-                        int(bits),
-                        1 if phase16 else 0,
-                        ux0,
-                        ux1,
-                        uy0,
-                        uy1,
-                        stream.cuda_stream,
-                    )
-                    if err:
-                        raise RuntimeError(f"yuv_to_endpoints_1080p CUDA error {err}")
+                    if use_1080p_fast:
+                        err = lib.yuv_to_endpoints_1080p(
+                            packed.data_ptr(),
+                            full.data_ptr(),
+                            half.data_ptr(),
+                            norm.data_ptr(),
+                            int(bits),
+                            1 if phase16 else 0,
+                            ux0,
+                            ux1,
+                            uy0,
+                            uy1,
+                            stream.cuda_stream,
+                        )
+                        if err:
+                            raise RuntimeError(f"yuv_to_endpoints_1080p CUDA error {err}")
+                    else:
+                        err = lib.yuv_to_endpoints(
+                            packed.data_ptr(),
+                            full.data_ptr(),
+                            half.data_ptr(),
+                            norm.data_ptr(),
+                            int(h),
+                            int(w),
+                            int(h_pad),
+                            int(w_pad),
+                            int(bits),
+                            1 if phase16 else 0,
+                            ux0,
+                            ux1,
+                            uy0,
+                            uy1,
+                            stream.cuda_stream,
+                        )
+                        if err:
+                            raise RuntimeError(f"yuv_to_endpoints CUDA error {err}")
                 return NativeEndpoints(full, half, norm)
 
-            # Fallback to Triton for unsupported bit depth / missing DLL.
-            UX0, UX1, UY0, UY1, _, _ = FILTERS[kernel]
-            tk = _load_triton_kernels()
-            triton = tk["triton"]
-            tmp = torch.empty((2, h // 2, w), device=packed.device, dtype=torch.float32)
-            with torch.cuda.device(packed.device):
-                tk["_up_x"][(triton.cdiv(h * w // 2, 256), 2)](packed, tmp, h, w, UX0, UX1, 256)
-                tk["_up_rgb_endpoints"][(triton.cdiv(960, 64), 544)](
-                    packed,
-                    tmp,
-                    full,
-                    half,
-                    norm,
-                    1 << (bits - 8),
-                    UY0,
-                    UY1,
-                    phase16,
-                    64,
-                    num_warps=4,
-                    enable_fp_fusion=False,
-                )
-            return NativeEndpoints(full, half, norm)
+            if use_1080p_fast:
+                # Fallback to Triton for unsupported bit depth / missing DLL on 1080p.
+                if phase16:
+                    full = torch.empty(
+                        (1, 16, 544, 960),
+                        device=packed.device,
+                        dtype=torch.float16,
+                        memory_format=torch.channels_last,
+                    )
+                else:
+                    full = torch.empty(
+                        (1, 3, 1088, 1920), device=packed.device, dtype=torch.float16
+                    )
+                half = torch.empty((1, 3, 544, 960), device=packed.device, dtype=torch.float16)
+                norm = torch.empty((1, 544, 960, 3), device=packed.device, dtype=torch.float16)
+                UX0, UX1, UY0, UY1, _, _ = FILTERS[kernel]
+                tk = _load_triton_kernels()
+                triton = tk["triton"]
+                tmp = torch.empty((2, h // 2, w), device=packed.device, dtype=torch.float32)
+                with torch.cuda.device(packed.device):
+                    tk["_up_x"][(triton.cdiv(h * w // 2, 256), 2)](packed, tmp, h, w, UX0, UX1, 256)
+                    tk["_up_rgb_endpoints"][(triton.cdiv(960, 64), 544)](
+                        packed,
+                        tmp,
+                        full,
+                        half,
+                        norm,
+                        1 << (bits - 8),
+                        UY0,
+                        UY1,
+                        phase16,
+                        64,
+                        num_warps=4,
+                        enable_fp_fusion=False,
+                    )
+                return NativeEndpoints(full, half, norm)
         dtype = torch.float32
 
     UX0, UX1, UY0, UY1, _, _ = FILTERS[kernel]

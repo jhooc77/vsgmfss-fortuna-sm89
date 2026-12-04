@@ -109,6 +109,26 @@ def load_encoder_l2_library(dll_path: str | Path | None = None) -> ctypes.CDLL:
         ]
         lib.yuv_to_endpoints_1080p.restype = i32
 
+        if hasattr(lib, "yuv_to_endpoints"):
+            lib.yuv_to_endpoints.argtypes = [
+                ptr,
+                ptr,
+                ptr,
+                ptr,
+                i32,
+                i32,
+                i32,
+                i32,
+                i32,
+                i32,
+                f32p,
+                f32p,
+                f32p,
+                f32p,
+                ptr,
+            ]
+            lib.yuv_to_endpoints.restype = i32
+
         lib.normalize_rgb_nchw_to_nhwc_fp16.argtypes = [
             ptr,
             ptr,
@@ -238,6 +258,8 @@ class PhaseCEncoder(nn.Module):
         self,
         batch: int = 1,
         *,
+        height: int = 544,
+        width: int = 960,
         weights_path: str | Path | None = None,
         device: str | torch.device = "cuda",
         dll_path: str | Path | None = None,
@@ -246,7 +268,20 @@ class PhaseCEncoder(nn.Module):
         super().__init__()
         if batch not in (1, 2):
             raise ValueError(f"PhaseCEncoder supports batch 1 or 2, got {batch}")
+        if (
+            isinstance(height, bool)
+            or isinstance(width, bool)
+            or not isinstance(height, int)
+            or not isinstance(width, int)
+        ):
+            raise ValueError(f"Expected integer L1 dimensions (height, width), got ({height!r}, {width!r})")
+        if height < 8 or width < 8 or (height % 8) != 0 or (width % 8) != 0:
+            raise ValueError(
+                f"PhaseCEncoder requires height>=8, width>=8 divisible by 8, got ({height}, {width})"
+            )
         self.batch = int(batch)
+        self.height = int(height)
+        self.width = int(width)
         self.device = torch.empty(0, device=device).device
         if self.device.type != "cuda":
             raise ValueError("PhaseCEncoder requires a CUDA device")
@@ -320,7 +355,7 @@ class PhaseCEncoder(nn.Module):
             eps=self.eps,
         )
 
-        ws_bytes = int(self._lib.encoder_l2_workspace_bytes(self.batch, self.HEIGHT, self.WIDTH))
+        ws_bytes = int(self._lib.encoder_l2_workspace_bytes(self.batch, self.height, self.width))
         self._workspace = torch.empty(ws_bytes, dtype=torch.uint8, device=self.device)
 
     @property
@@ -332,18 +367,18 @@ class PhaseCEncoder(nn.Module):
         self, nhwc: torch.Tensor, fine: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if (
-            tuple(nhwc.shape) != (self.batch, self.HEIGHT, self.WIDTH, 3)
+            tuple(nhwc.shape) != (self.batch, self.height, self.width, 3)
             or nhwc.dtype != torch.float16
             or nhwc.device != self.device
         ):
             raise ValueError(
-                f"Expected normalized FP16 NHWC [{self.batch},{self.HEIGHT},{self.WIDTH},3] on {self.device}, "
+                f"Expected normalized FP16 NHWC [{self.batch},{self.height},{self.width},3] on {self.device}, "
                 f"got {tuple(nhwc.shape)} {nhwc.dtype} {nhwc.device}"
             )
         if not nhwc.is_contiguous():
             nhwc = nhwc.contiguous()
-        fine_h = self.HEIGHT // 4
-        fine_w = self.WIDTH // 4
+        fine_h = self.height // 4
+        fine_w = self.width // 4
         if (
             tuple(fine.shape) != (self.batch, 128, fine_h, fine_w)
             or fine.dtype != torch.float16
@@ -380,8 +415,8 @@ class PhaseCEncoder(nn.Module):
                 self._workspace.data_ptr(),
                 fine.data_ptr(),
                 self.batch,
-                self.HEIGHT,
-                self.WIDTH,
+                self.height,
+                self.width,
                 stream.cuda_stream,
             )
             if err:
@@ -395,7 +430,7 @@ class PhaseCEncoder(nn.Module):
     @torch.inference_mode()
     def encode_normalized(self, nhwc: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         fine = torch.empty(
-            (self.batch, 128, self.HEIGHT // 4, self.WIDTH // 4),
+            (self.batch, 128, self.height // 4, self.width // 4),
             device=self.device,
             dtype=torch.float16,
             memory_format=torch.channels_last,
@@ -407,12 +442,12 @@ class PhaseCEncoder(nn.Module):
     @torch.inference_mode()
     def forward(self, normalized: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         if (
-            tuple(normalized.shape) != (self.batch, 3, self.HEIGHT, self.WIDTH)
+            tuple(normalized.shape) != (self.batch, 3, self.height, self.width)
             or normalized.dtype != torch.float16
             or normalized.device != self.device
         ):
             raise ValueError(
-                f"Expected normalized FP16 NCHW [{self.batch},3,{self.HEIGHT},{self.WIDTH}] on {self.device}, "
+                f"Expected normalized FP16 NCHW [{self.batch},3,{self.height},{self.width}] on {self.device}, "
                 f"got {tuple(normalized.shape)} {normalized.dtype} {normalized.device}"
             )
         return self.encode_normalized(normalized.permute(0, 2, 3, 1).contiguous())
@@ -420,15 +455,15 @@ class PhaseCEncoder(nn.Module):
     @torch.inference_mode()
     def encode(self, rgb: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         if (
-            tuple(rgb.shape) != (self.batch, 3, self.HEIGHT, self.WIDTH)
+            tuple(rgb.shape) != (self.batch, 3, self.height, self.width)
             or rgb.dtype != torch.float16
             or rgb.device != self.device
         ):
             raise ValueError(
-                f"Expected FP16 RGB [{self.batch},3,{self.HEIGHT},{self.WIDTH}] on {self.device}, "
+                f"Expected FP16 RGB [{self.batch},3,{self.height},{self.width}] on {self.device}, "
                 f"got {tuple(rgb.shape)} {rgb.dtype} {rgb.device}"
             )
-        normalized = rgb.new_empty((self.batch, self.HEIGHT, self.WIDTH, 3))
+        normalized = rgb.new_empty((self.batch, self.height, self.width, 3))
         with torch.cuda.device(self.device):
             stream = torch.cuda.current_stream(self.device)
             rgb.record_stream(stream)
@@ -438,8 +473,8 @@ class PhaseCEncoder(nn.Module):
                 rgb.data_ptr(),
                 normalized.data_ptr(),
                 self.batch,
-                self.HEIGHT,
-                self.WIDTH,
+                self.height,
+                self.width,
                 sb,
                 sc,
                 sh,

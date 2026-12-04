@@ -46,8 +46,29 @@ def _check_finite_weight(tensor: torch.Tensor, name: str) -> None:
 
 class FoldedFlow(NativeFlow):
     @torch.no_grad()
-    def __init__(self, directory, device):
+    def __init__(self, directory, device, *, size: tuple[int, int] = (544, 960)):
+        if (
+            not isinstance(size, (tuple, list))
+            or len(size) != 2
+            or any(
+                isinstance(n, bool) or not isinstance(n, int) or n < 64 or (n % 32) != 0
+                for n in size
+            )
+        ):
+            raise ValueError(
+                f"FoldedFlow size must be (height, width) >= (64, 64) divisible by 32, got {size!r}"
+            )
+        h1, w1 = int(size[0]), int(size[1])
+        is_1080p = (h1, w1) == (544, 960)
         root = Path(directory) if directory is not None else None
+        if root is not None and (root / "flownet.pkl").is_file():
+            flownet_path = root / "flownet.pkl"
+        elif (Path(model_dir) / "flownet.pkl").is_file():
+            flownet_path = Path(model_dir) / "flownet.pkl"
+        else:
+            from .faithful import resolve_checkpoint
+
+            flownet_path = resolve_checkpoint("flownet.pkl")
         backbone = None
 
         # 1. Prefer Phase C Track 3 Zero-TRT SM89 CNNEncoder (requires zero .plan files).
@@ -55,14 +76,24 @@ class FoldedFlow(NativeFlow):
             try:
                 from .phaseC_encoder import PhaseCEncoder
 
-                backbone = PhaseCEncoder(1, device=device)
+                backbone = PhaseCEncoder(
+                    1, height=h1, width=w1, weights_path=flownet_path, device=device
+                )
             except (ImportError, RuntimeError, ValueError, OSError) as exc:
+                if not is_1080p:
+                    raise RuntimeError(
+                        f"PhaseCEncoder is required for non-1080p FoldedFlow size {(h1, w1)}: {exc}"
+                    ) from exc
                 warnings.warn(
                     f"GMFSS failed to load PhaseCEncoder, falling back to legacy encoder: {exc}"
                 )
                 backbone = None
+        elif not is_1080p:
+            raise RuntimeError(
+                f"PhaseCEncoder (encoder_l2_engine.dll) is required for non-1080p FoldedFlow size {(h1, w1)}"
+            )
 
-        # 2. Legacy Phase B TRT encoder fallback (only when PhaseCEncoder is unavailable).
+        # 2. Legacy Phase B TRT encoder fallback (only for 1080p when PhaseCEncoder is unavailable).
         encoder_plan = None
         if backbone is None and root is not None:
             phaseb_plan = root / "encoder1_phaseB_nhwc.plan"
@@ -90,13 +121,10 @@ class FoldedFlow(NativeFlow):
             device,
             encoder_plan=encoder_plan,
             backbone=backbone,
+            size=(h1, w1),
+            weights=flownet_path,
         )
 
-        flownet_path = (
-            root / "flownet.pkl"
-            if (root is not None and (root / "flownet.pkl").is_file())
-            else Path(model_dir) / "flownet.pkl"
-        )
         weights = torch.load(
             flownet_path, weights_only=True, map_location="cpu"
         )

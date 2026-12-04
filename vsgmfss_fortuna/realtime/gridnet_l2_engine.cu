@@ -1474,6 +1474,7 @@ struct GridNetWeights {
     float s_tail_pre;
 };
 
+// Legacy 120-byte ABI (preserved 100% verbatim for backward-compatible 1080p callers!)
 struct GridNetWorkspace {
     __half* x01_full;     // [544, 960, 64]
     __half* hd10_or_x14;  // [272, 480, 128] (h_d10 in S1/S2A, X14 in S2C/S3)
@@ -1483,14 +1484,86 @@ struct GridNetWorkspace {
     __half* r2_buf1;      // [136, 240, 192] (h_d21 -> X25)
     __half* r2_buf2;      // [136, 240, 192] (scratch ping)
     __half* r2_buf3;      // [136, 240, 192] (scratch pong)
-    __half* band_b;       // >= 14 MiB L2 band scratch
-    __half* band_c;       // >= 14 MiB L2 band scratch
-    __half* band_d;       // >= 14 MiB L2 band scratch
-    __half* band_e;       // >= 14 MiB L2 band scratch (aliases x11_full in S3!)
+    __half* band_b;       // L2 band scratch
+    __half* band_c;       // L2 band scratch
+    __half* band_d;       // L2 band scratch
+    __half* band_e;       // L2 band scratch (aliases x11_full in S3!)
     void*   aux_stream;   // Optional secondary cudaStream_t for wave-tail DAG overlap
     void*   ev_fork;      // Pre-created cudaEvent_t for fork
     void*   ev_join;      // Pre-created cudaEvent_t for join
 };
+static_assert(sizeof(GridNetWorkspace) == 120, "Legacy GridNetWorkspace ABI must remain 120 bytes");
+
+constexpr uint32_t GRIDNET_L2_ABI_VERSION = 2u;
+
+// Versioned 136-byte dynamic-resolution ABI (used exclusively by *_v2 exports!)
+struct GridNetWorkspaceV2 {
+    uint32_t struct_bytes;  // must equal sizeof(GridNetWorkspaceV2) == 136
+    uint32_t abi_version;   // must equal GRIDNET_L2_ABI_VERSION (2)
+    __half* x01_full;       // [H0, W0, 64]
+    __half* hd10_or_x14;    // [H1, W1, 128]
+    __half* hd11_or_x15;    // [H1, W1, 128]
+    __half* x11_full;       // [H1, W1, 128]
+    __half* r2_buf0;        // [H2, W2, 192]
+    __half* r2_buf1;        // [H2, W2, 192]
+    __half* r2_buf2;        // [H2, W2, 192]
+    __half* r2_buf3;        // [H2, W2, 192]
+    __half* band_b;         // L2 band scratch
+    __half* band_c;         // L2 band scratch
+    __half* band_d;         // L2 band scratch
+    __half* band_e;         // L2 band scratch
+    void*   aux_stream;     // Optional secondary cudaStream_t
+    void*   ev_fork;        // Pre-created cudaEvent_t for fork
+    void*   ev_join;        // Pre-created cudaEvent_t for join
+    int     H0;             // L1 height (>= 64, multiple of 32)
+    int     W0;             // L1 width  (>= 64, multiple of 32)
+};
+static_assert(sizeof(GridNetWorkspaceV2) == 136, "GridNetWorkspaceV2 ABI must be 136 bytes");
+
+static inline bool valid_ws_dims(int H0, int W0) {
+    return H0 >= 64 && W0 >= 64 && (H0 % 32) == 0 && (W0 % 32) == 0;
+}
+static inline bool valid_ws_v2(const GridNetWorkspaceV2* WS) {
+    return WS != nullptr
+        && WS->struct_bytes == static_cast<uint32_t>(sizeof(GridNetWorkspaceV2))
+        && WS->abi_version == GRIDNET_L2_ABI_VERSION
+        && valid_ws_dims(WS->H0, WS->W0);
+}
+static inline GridNetWorkspaceV2 make_legacy_ws_v2(const GridNetWorkspace* WS) {
+    GridNetWorkspaceV2 v2{};
+    v2.struct_bytes = static_cast<uint32_t>(sizeof(GridNetWorkspaceV2));
+    v2.abi_version  = GRIDNET_L2_ABI_VERSION;
+    v2.x01_full     = WS->x01_full;
+    v2.hd10_or_x14  = WS->hd10_or_x14;
+    v2.hd11_or_x15  = WS->hd11_or_x15;
+    v2.x11_full     = WS->x11_full;
+    v2.r2_buf0      = WS->r2_buf0;
+    v2.r2_buf1      = WS->r2_buf1;
+    v2.r2_buf2      = WS->r2_buf2;
+    v2.r2_buf3      = WS->r2_buf3;
+    v2.band_b       = WS->band_b;
+    v2.band_c       = WS->band_c;
+    v2.band_d       = WS->band_d;
+    v2.band_e       = WS->band_e;
+    v2.aux_stream   = WS->aux_stream;
+    v2.ev_fork      = WS->ev_fork;
+    v2.ev_join      = WS->ev_join;
+    v2.H0           = 544;
+    v2.W0           = 960;
+    return v2;
+}
+static inline int pick_r0_band_step(int H0, int W0) {
+    if (H0 == 544 && W0 == 960) return 136; // exact untouched 1080p!
+    const int64_t full_bytes = static_cast<int64_t>(H0) * static_cast<int64_t>(W0) * 128ll;
+    if (full_bytes <= 18ll * 1024ll * 1024ll) return H0; // B=1 zero-halo in L2 (<=480p)!
+    constexpr int64_t TARGET_BYTES = 16ll * 1024ll * 1024ll;
+    int nb = static_cast<int>((full_bytes + TARGET_BYTES - 1) / TARGET_BYTES);
+    if (nb < 1) nb = 1;
+    int step = (((H0 + nb - 1) / nb) + 7) & ~7;
+    if (step < 8) step = 8;
+    if (step > H0) step = H0;
+    return step;
+}
 
 // Dispatch flags bitmask:
 //   bit 0 ( 1): use_wino_r0  (Winograd V4-BN64 on all Row 0 joined 128->64: X00, X04, X05)
@@ -1605,35 +1678,37 @@ static void launch_s2_down(
 
 static void launch_deconv_192_128(
     const __half* up_in, const __half* w_pk, const float* b, __half* u_buf,
+    int H2, int W2, int W1,
     int u_y0, int u_y1, float alpha_in, float alpha_up, int /*flags*/, cudaStream_t st) {
     int iy_start = u_y0 >> 1;
     int iy_end = (u_y1 + 1) >> 1;
-    if (iy_end > 136) iy_end = 136;
-    dim3 g(8, (240 + 15) / 16, (iy_end - iy_start + 7) / 8);
+    if (iy_end > H2) iy_end = H2;
+    dim3 g(8, (W2 + 15) / 16, (iy_end - iy_start + 7) / 8);
     deconv4x4_4cta_kernel<192, 128, true><<<g, 128, SMEM_DECONV_4CTA, st>>>(
-        up_in, w_pk, b, u_buf, 136, 240, 480, iy_start, iy_end, u_y0, u_y1, alpha_in, alpha_up);
+        up_in, w_pk, b, u_buf, H2, W2, W1, iy_start, iy_end, u_y0, u_y1, alpha_in, alpha_up);
 }
 
 static void launch_deconv_128_64(
     const __half* up_in, const __half* w_pk, const float* b, __half* u_buf,
+    int H1, int W1, int W0,
     int u_y0, int u_y1, float alpha_in, float alpha_up, int /*flags*/, cudaStream_t st) {
     int iy_start = u_y0 >> 1;
     int iy_end = (u_y1 + 1) >> 1;
-    if (iy_end > 272) iy_end = 272;
-    dim3 g(4, (480 + 15) / 16, (iy_end - iy_start + 7) / 8);
+    if (iy_end > H1) iy_end = H1;
+    dim3 g(4, (W1 + 15) / 16, (iy_end - iy_start + 7) / 8);
     deconv4x4_4cta_kernel<128, 64, true><<<g, 128, SMEM_DECONV_4CTA, st>>>(
-        up_in, w_pk, b, u_buf, 272, 480, 960, iy_start, iy_end, u_y0, u_y1, alpha_in, alpha_up);
+        up_in, w_pk, b, u_buf, H1, W1, W0, iy_start, iy_end, u_y0, u_y1, alpha_in, alpha_up);
 }
 
-static inline bool can_overlap(const GridNetWorkspace* WS, int flags) {
+static inline bool can_overlap(const GridNetWorkspaceV2* WS, int flags) {
     return (flags & (1 << 21)) && WS->aux_stream != nullptr && WS->ev_fork != nullptr && WS->ev_join != nullptr;
 }
-static inline cudaError_t fork_aux(const GridNetWorkspace* WS, cudaStream_t st) {
+static inline cudaError_t fork_aux(const GridNetWorkspaceV2* WS, cudaStream_t st) {
     cudaError_t e = cudaEventRecord(reinterpret_cast<cudaEvent_t>(WS->ev_fork), st);
     if (e != cudaSuccess) return e;
     return cudaStreamWaitEvent(reinterpret_cast<cudaStream_t>(WS->aux_stream), reinterpret_cast<cudaEvent_t>(WS->ev_fork), 0);
 }
-static inline cudaError_t join_aux(const GridNetWorkspace* WS, cudaStream_t st) {
+static inline cudaError_t join_aux(const GridNetWorkspaceV2* WS, cudaStream_t st) {
     cudaError_t e = cudaEventRecord(reinterpret_cast<cudaEvent_t>(WS->ev_join), reinterpret_cast<cudaStream_t>(WS->aux_stream));
     if (e != cudaSuccess) return e;
     return cudaStreamWaitEvent(st, reinterpret_cast<cudaEvent_t>(WS->ev_join), 0);
@@ -1691,23 +1766,34 @@ __declspec(dllexport) int gridnet_l2_init() {
     return 0;
 }
 
-// Stage 1: Row 0 Enc for core band [y0, y1) (0 <= y0 < y1 <= 544, even).
-// Inputs: x0_band [y_in_lo..y_in_hi, 960, 16], x1_band [y_in_lo..y_in_hi, 960, 128]
+__declspec(dllexport) int gridnet_l2_abi_version(void) {
+    return static_cast<int>(gnet::GRIDNET_L2_ABI_VERSION);
+}
+
+__declspec(dllexport) int gridnet_l2_workspace_v2_bytes(void) {
+    return static_cast<int>(sizeof(gnet::GridNetWorkspaceV2));
+}
+
+// Stage 1: Row 0 Enc for core band [y0, y1) (0 <= y0 < y1 <= H0, even).
+// Inputs: x0_band [y_in_lo..y_in_hi, W0, 16], x1_band [y_in_lo..y_in_hi, W0, 128]
 // Writes: X01_full[y0..y1], h_d10[y0/2..y1/2], h_d11[y0/2..y1/2]
-__declspec(dllexport) int gridnet_l2_stage1_band(
+__declspec(dllexport) int gridnet_l2_stage1_band_v2(
     const void* x0_band, const void* x1_band,
-    const gnet::GridNetWeights* W, const gnet::GridNetWorkspace* WS,
+    const gnet::GridNetWeights* W, const gnet::GridNetWorkspaceV2* WS,
     int y0, int y1, int y_in_base, int x0_preact, int x1_preact, int flags, void* stream_ptr) {
     using namespace gnet;
+    if (!x0_band || !x1_band || !W || !valid_ws_v2(WS)) return (int)cudaErrorInvalidValue;
+    const int H0 = WS->H0, W0 = WS->W0, W1 = W0 >> 1;
+    if (y0 < 0 || y1 > H0 || y0 >= y1 || (y0 & 1) != 0 || (y1 & 1) != 0) return (int)cudaErrorInvalidValue;
     cudaStream_t st = reinterpret_cast<cudaStream_t>(stream_ptr);
-    constexpr int H0 = 544, W0 = 960, W1 = 480;
 
     if (y0 == 0 && y1 == H0) {
+        if (y_in_base != 0) return (int)cudaErrorInvalidValue;
+        const int step = pick_r0_band_step(H0, W0);
         // 1-3. head.1 + head1.1 -> X00 (band_d)
-        if (!(flags & 128)) {
-            // Surgical 4-band (136 = 17*8 exact even rows!) L2-resident h_h0 + h_h1 (32.4 MiB <= 48 MiB L2!)
-            for (int by = 0; by < H0; by += 136) {
-                const int by1 = by + 136;
+        if (!(flags & 128) && step < H0) {
+            for (int by = 0; by < H0; by += step) {
+                const int by1 = (by + step < H0) ? (by + step) : H0;
                 const int r_hh_lo = clamp_i(by - 1, 0, H0), r_hh_hi = clamp_i(by1 + 1, 0, H0);
                 {
                     dim3 g((W0 + 31) / 32, (r_hh_hi - r_hh_lo + 7) / 8, 1);
@@ -1757,9 +1843,9 @@ __declspec(dllexport) int gridnet_l2_stage1_band(
             W0, W1, 64, 128, 0, H0 >> 1, 0, 0, 0, H0, W->s_d10_0, W->s_d10_2, flags, st);
 
         // 5-6. res01.1 -> X01 = res01.3 + X00 -> down11.1
-        if (!(flags & 64)) {
-            for (int by = 0; by < H0; by += 136) {
-                int by1 = by + 136;
+        if (!(flags & 64) && step < H0) {
+            for (int by = 0; by < H0; by += step) {
+                int by1 = (by + step < H0) ? (by + step) : H0;
                 int r1_lo = clamp_i((by - 1) & ~1, 0, H0), r1_hi = clamp_i(by1 + 1, 0, H0);
                 launch_s1_single<true, true, false, false>(WS->band_d, W->w_res01_1, W->b_res01_1, nullptr,
                     WS->band_b, nullptr, W0, 64, 64, r1_lo, r1_hi, r1_lo, 0, 0, H0, 0, 0, 0, W->s_res01_0, W->s_res01_2, flags, st);
@@ -1782,6 +1868,7 @@ __declspec(dllexport) int gridnet_l2_stage1_band(
     const int r_x00_lo  = clamp_i((y0 - 3) & ~1, 0, H0),   r_x00_hi  = clamp_i((y1 + 4) & ~1, 0, H0);
     const int r_hh_lo   = clamp_i(r_x00_lo - 1, 0, H0),    r_hh_hi   = clamp_i(r_x00_hi + 1, 0, H0);
     const int r_in_lo   = clamp_i(r_hh_lo - 1, 0, H0),     r_in_hi   = clamp_i(r_hh_hi + 1, 0, H0);
+    if (y_in_base < 0 || y_in_base > r_in_lo) return (int)cudaErrorInvalidValue;
 
     {
         dim3 g((W0 + 31) / 32, (r_hh_hi - r_hh_lo + 7) / 8, 1);
@@ -1815,22 +1902,26 @@ __declspec(dllexport) int gridnet_l2_stage1_band(
     return (int)cudaGetLastError();
 }
 
-// Stage 2A: Row 1 Enc for core band [y0, y1) (0 <= y0 < y1 <= 272, even).
-// Input: x2_band [y_in_base.., 480, 256]; reads h_d10 & h_d11 from WS
+// Stage 2A: Row 1 Enc for core band [y0, y1) (0 <= y0 < y1 <= H1, even).
+// Input: x2_band [y_in_base.., W1, 256]; reads h_d10 & h_d11 from WS
 // Writes: x11_full[y0..y1], r2_buf0(h_d20)[y0/2..y1/2], r2_buf1(h_d21)[y0/2..y1/2]
-__declspec(dllexport) int gridnet_l2_stage2a_band(
+__declspec(dllexport) int gridnet_l2_stage2a_band_v2(
     const void* x2_band,
-    const gnet::GridNetWeights* W, const gnet::GridNetWorkspace* WS,
+    const gnet::GridNetWeights* W, const gnet::GridNetWorkspaceV2* WS,
     int y0, int y1, int y_in_base, int x2_preact, int flags, void* stream_ptr) {
     using namespace gnet;
+    if (!x2_band || !W || !valid_ws_v2(WS)) return (int)cudaErrorInvalidValue;
+    const int H0 = WS->H0, W0 = WS->W0;
+    const int H1 = H0 >> 1, W1 = W0 >> 1, W2 = W0 >> 2;
+    if (y0 < 0 || y1 > H1 || y0 >= y1 || (y0 & 1) != 0 || (y1 & 1) != 0) return (int)cudaErrorInvalidValue;
     cudaStream_t st = reinterpret_cast<cudaStream_t>(stream_ptr);
-    constexpr int H1 = 272, W1 = 480, W2 = 240;
 
     const int r_x11_lo  = clamp_i((y0 - 1) & ~1, 0, H1),   r_x11_hi  = clamp_i((y1 + 2) & ~1, 0, H1);
     const int r_hr11_lo = clamp_i(r_x11_lo - 1, 0, H1),    r_hr11_hi = clamp_i(r_x11_hi + 1, 0, H1);
     const int r_x10_lo  = clamp_i((r_hr11_lo - 1) & ~1, 0, H1), r_x10_hi = clamp_i((r_hr11_hi + 2) & ~1, 0, H1);
     const int r_hh2_lo  = clamp_i(r_x10_lo - 1, 0, H1),    r_hh2_hi  = clamp_i(r_x10_hi + 1, 0, H1);
     const int r_in2_lo  = clamp_i(r_hh2_lo - 1, 0, H1),    r_in2_hi  = clamp_i(r_hh2_hi + 1, 0, H1);
+    if (y_in_base < 0 || y_in_base > r_in2_lo) return (int)cudaErrorInvalidValue;
 
     // 1. head2.1(x2_band) -> band_b (h_h2 on r_hh2)
     if (x2_preact)
@@ -1869,13 +1960,14 @@ __declspec(dllexport) int gridnet_l2_stage2a_band(
 }
 
 // Async Row 2 head3.1(x3_full) -> r2_buf2 (can overlap with r1_post_head_full wave tails!)
-__declspec(dllexport) int gridnet_l2_r2_head3_only(
+__declspec(dllexport) int gridnet_l2_r2_head3_only_v2(
     const void* x3_full,
-    const gnet::GridNetWeights* W, const gnet::GridNetWorkspace* WS,
+    const gnet::GridNetWeights* W, const gnet::GridNetWorkspaceV2* WS,
     int x3_preact, int flags, void* stream_ptr) {
     using namespace gnet;
+    if (!x3_full || !W || !valid_ws_v2(WS)) return (int)cudaErrorInvalidValue;
     cudaStream_t st = reinterpret_cast<cudaStream_t>(stream_ptr);
-    constexpr int H2 = 136, W2 = 240;
+    const int H2 = WS->H0 >> 2, W2 = WS->W0 >> 2;
     if (x3_preact)
         launch_s1_single<false, true, false, false>((const __half*)x3_full, W->w_head3_1, W->b_head3_1, nullptr,
             WS->r2_buf2, nullptr, W2, 384, 192, 0, H2, 0, 0, 0, H2, 0, 0, 0, 0.0f, W->s_head3_2, flags, st);
@@ -1885,16 +1977,17 @@ __declspec(dllexport) int gridnet_l2_r2_head3_only(
     return (int)cudaGetLastError();
 }
 
-// Stage 2B: Row 2 Full (136x240, C=192, 0% halo, L2 ping-pong!)
-// Input: x3_full [136, 240, 384], reads h_d20 (r2_buf0) & h_d21 (r2_buf1)
+// Stage 2B: Row 2 Full (H2xW2, C=192, 0% halo, L2 ping-pong!)
+// Input: x3_full [H2, W2, 384], reads h_d20 (r2_buf0) & h_d21 (r2_buf1)
 // Output: X24 -> r2_buf0, X25 -> r2_buf1
-__declspec(dllexport) int gridnet_l2_stage2b_row2(
+__declspec(dllexport) int gridnet_l2_stage2b_row2_v2(
     const void* x3_full,
-    const gnet::GridNetWeights* W, const gnet::GridNetWorkspace* WS,
+    const gnet::GridNetWeights* W, const gnet::GridNetWorkspaceV2* WS,
     int x3_preact, int flags, void* stream_ptr) {
     using namespace gnet;
+    if ((!x3_full && !(flags & (1 << 22))) || !W || !valid_ws_v2(WS)) return (int)cudaErrorInvalidValue;
     cudaStream_t st = reinterpret_cast<cudaStream_t>(stream_ptr);
-    constexpr int H2 = 136, W2 = 240;
+    const int H2 = WS->H0 >> 2, W2 = WS->W0 >> 2;
 
     // 1. head3.1(x3) -> r2_buf2 (h_h3) unless precomputed asynchronously (flags & (1<<22))
     if (!(flags & (1 << 22))) {
@@ -1938,13 +2031,15 @@ __declspec(dllexport) int gridnet_l2_stage2b_row2(
 }
 
 // Fused Stage 2B + Stage 2C (Full): overlaps Row 2 res25.1+res25.3 (aux, 3.19w) with Row 1 up14+res14+X14 (st, 8.5w)!
-__declspec(dllexport) int gridnet_l2_stage2bc_fused(
+__declspec(dllexport) int gridnet_l2_stage2bc_fused_v2(
     const void* x3_full,
-    const gnet::GridNetWeights* W, const gnet::GridNetWorkspace* WS,
+    const gnet::GridNetWeights* W, const gnet::GridNetWorkspaceV2* WS,
     int x3_preact, int flags, void* stream_ptr) {
     using namespace gnet;
+    if ((!x3_full && !(flags & (1 << 22))) || !W || !valid_ws_v2(WS)) return (int)cudaErrorInvalidValue;
     cudaStream_t st = reinterpret_cast<cudaStream_t>(stream_ptr);
-    constexpr int H2 = 136, W2 = 240, H1 = 272, W1 = 480;
+    const int H0 = WS->H0, W0 = WS->W0;
+    const int H1 = H0 >> 1, W1 = W0 >> 1, H2 = H0 >> 2, W2 = W0 >> 2;
 
     if (!(flags & (1 << 22))) {
         if (x3_preact)
@@ -1978,7 +2073,7 @@ __declspec(dllexport) int gridnet_l2_stage2bc_fused(
         launch_s1_single<false, false, true, false>(WS->r2_buf3, W->w_res25_3, W->b_res25_3, WS->r2_buf0,
             WS->r2_buf1, nullptr, W2, 192, 192, 0, H2, 0, 0, 0, H2, 0, 0, 0, 0.0f, 0.0f, flags, aux);
 
-        launch_deconv_192_128(WS->r2_buf0, W->w_up14_1, W->b_up14_1, WS->band_b, 0, H1, W->s_up14_0, W->s_up14_2, flags, st);
+        launch_deconv_192_128(WS->r2_buf0, W->w_up14_1, W->b_up14_1, WS->band_b, H2, W2, W1, 0, H1, W->s_up14_0, W->s_up14_2, flags, st);
         launch_s1_single<true, true, false, false>(WS->x11_full, W->w_res14_1, W->b_res14_1, nullptr,
             WS->band_c, nullptr, W1, 128, 128, 0, H1, 0, 0, 0, H1, 0, 0, 0, W->s_res14_0, W->s_res14_2, flags, st);
         launch_s1_joined<true, false>(WS->band_b, WS->band_c, W->w_j_x14_dir, W->u_j_x14_wino, W->b_j_x14, WS->x11_full,
@@ -1990,7 +2085,7 @@ __declspec(dllexport) int gridnet_l2_stage2bc_fused(
         // Now X25 (r2_buf1) and X14 (hd10_or_x14) are both ready! Overlap up15.1 (aux) || res15.1 (st)!
         record_first_err(first_err, fork_aux(WS, st));
         if (first_err != cudaSuccess) return (int)first_err;
-        launch_deconv_192_128(WS->r2_buf1, W->w_up15_1, W->b_up15_1, WS->band_b, 0, H1, W->s_up15_0, W->s_up15_2, flags, aux);
+        launch_deconv_192_128(WS->r2_buf1, W->w_up15_1, W->b_up15_1, WS->band_b, H2, W2, W1, 0, H1, W->s_up15_0, W->s_up15_2, flags, aux);
         launch_s1_single<true, true, false, false>(WS->hd10_or_x14, W->w_res15_1, W->b_res15_1, nullptr,
             WS->band_c, nullptr, W1, 128, 128, 0, H1, 0, 0, 0, H1, 0, 0, 0, W->s_res15_0, W->s_res15_2, flags, st);
         record_first_err(first_err, cudaGetLastError());
@@ -2003,12 +2098,12 @@ __declspec(dllexport) int gridnet_l2_stage2bc_fused(
             WS->r2_buf3, nullptr, W2, 192, 192, 0, H2, 0, 0, 0, H2, 0, 0, 0, W->s_res25_0, W->s_res25_2, flags, st);
         launch_s1_single<false, false, true, false>(WS->r2_buf3, W->w_res25_3, W->b_res25_3, WS->r2_buf0,
             WS->r2_buf1, nullptr, W2, 192, 192, 0, H2, 0, 0, 0, H2, 0, 0, 0, 0.0f, 0.0f, flags, st);
-        launch_deconv_192_128(WS->r2_buf0, W->w_up14_1, W->b_up14_1, WS->band_b, 0, H1, W->s_up14_0, W->s_up14_2, flags, st);
+        launch_deconv_192_128(WS->r2_buf0, W->w_up14_1, W->b_up14_1, WS->band_b, H2, W2, W1, 0, H1, W->s_up14_0, W->s_up14_2, flags, st);
         launch_s1_single<true, true, false, false>(WS->x11_full, W->w_res14_1, W->b_res14_1, nullptr,
             WS->band_c, nullptr, W1, 128, 128, 0, H1, 0, 0, 0, H1, 0, 0, 0, W->s_res14_0, W->s_res14_2, flags, st);
         launch_s1_joined<true, false>(WS->band_b, WS->band_c, W->w_j_x14_dir, W->u_j_x14_wino, W->b_j_x14, WS->x11_full,
             WS->hd10_or_x14, nullptr, W1, 128, 128, 0, H1, 0, 0, 0, 0, H1, 0, 0, 0, flag_wino_r1_dec(flags), flags, st);
-        launch_deconv_192_128(WS->r2_buf1, W->w_up15_1, W->b_up15_1, WS->band_b, 0, H1, W->s_up15_0, W->s_up15_2, flags, st);
+        launch_deconv_192_128(WS->r2_buf1, W->w_up15_1, W->b_up15_1, WS->band_b, H2, W2, W1, 0, H1, W->s_up15_0, W->s_up15_2, flags, st);
         launch_s1_single<true, true, false, false>(WS->hd10_or_x14, W->w_res15_1, W->b_res15_1, nullptr,
             WS->band_c, nullptr, W1, 128, 128, 0, H1, 0, 0, 0, H1, 0, 0, 0, W->s_res15_0, W->s_res15_2, flags, st);
         launch_s1_joined<true, false>(WS->band_b, WS->band_c, W->w_j_x15_dir, W->u_j_x15_wino, W->b_j_x15, WS->hd10_or_x14,
@@ -2018,15 +2113,18 @@ __declspec(dllexport) int gridnet_l2_stage2bc_fused(
     return (int)first_err;
 }
 
-// Stage 2C: Row 1 Dec for core band [y0, y1) (0 <= y0 < y1 <= 272).
+// Stage 2C: Row 1 Dec for core band [y0, y1) (0 <= y0 < y1 <= H1).
 // Reads: X24 (r2_buf0), X25 (r2_buf1), X11 (x11_full)
 // Writes: X14 (hd10_or_x14[y0..y1]), X15 (hd11_or_x15[y0..y1])
-__declspec(dllexport) int gridnet_l2_stage2c_band(
-    const gnet::GridNetWeights* W, const gnet::GridNetWorkspace* WS,
+__declspec(dllexport) int gridnet_l2_stage2c_band_v2(
+    const gnet::GridNetWeights* W, const gnet::GridNetWorkspaceV2* WS,
     int y0, int y1, int flags, void* stream_ptr) {
     using namespace gnet;
+    if (!W || !valid_ws_v2(WS)) return (int)cudaErrorInvalidValue;
+    const int H0 = WS->H0, W0 = WS->W0;
+    const int H1 = H0 >> 1, W1 = W0 >> 1, H2 = H0 >> 2, W2 = W0 >> 2;
+    if (y0 < 0 || y1 > H1 || y0 >= y1) return (int)cudaErrorInvalidValue;
     cudaStream_t st = reinterpret_cast<cudaStream_t>(stream_ptr);
-    constexpr int H1 = 272, W1 = 480;
 
     if (y0 == 0 && y1 == H1) {
         cudaError_t first_err = cudaSuccess;
@@ -2034,7 +2132,7 @@ __declspec(dllexport) int gridnet_l2_stage2c_band(
             cudaStream_t aux = reinterpret_cast<cudaStream_t>(WS->aux_stream);
             record_first_err(first_err, fork_aux(WS, st));
             if (first_err != cudaSuccess) return (int)first_err;
-            launch_deconv_192_128(WS->r2_buf0, W->w_up14_1, W->b_up14_1, WS->band_b, 0, H1, W->s_up14_0, W->s_up14_2, flags, aux);
+            launch_deconv_192_128(WS->r2_buf0, W->w_up14_1, W->b_up14_1, WS->band_b, H2, W2, W1, 0, H1, W->s_up14_0, W->s_up14_2, flags, aux);
             launch_s1_single<true, true, false, false>(WS->x11_full, W->w_res14_1, W->b_res14_1, nullptr,
                 WS->band_c, nullptr, W1, 128, 128, 0, H1, 0, 0, 0, H1, 0, 0, 0, W->s_res14_0, W->s_res14_2, flags, st);
             record_first_err(first_err, cudaGetLastError());
@@ -2046,7 +2144,7 @@ __declspec(dllexport) int gridnet_l2_stage2c_band(
             if (first_err != cudaSuccess) return (int)first_err;
             record_first_err(first_err, fork_aux(WS, st));
             if (first_err != cudaSuccess) return (int)first_err;
-            launch_deconv_192_128(WS->r2_buf1, W->w_up15_1, W->b_up15_1, WS->band_b, 0, H1, W->s_up15_0, W->s_up15_2, flags, aux);
+            launch_deconv_192_128(WS->r2_buf1, W->w_up15_1, W->b_up15_1, WS->band_b, H2, W2, W1, 0, H1, W->s_up15_0, W->s_up15_2, flags, aux);
             launch_s1_single<true, true, false, false>(WS->hd10_or_x14, W->w_res15_1, W->b_res15_1, nullptr,
                 WS->band_c, nullptr, W1, 128, 128, 0, H1, 0, 0, 0, H1, 0, 0, 0, W->s_res15_0, W->s_res15_2, flags, st);
             record_first_err(first_err, cudaGetLastError());
@@ -2055,12 +2153,12 @@ __declspec(dllexport) int gridnet_l2_stage2c_band(
             launch_s1_joined<true, false>(WS->band_b, WS->band_c, W->w_j_x15_dir, W->u_j_x15_wino, W->b_j_x15, WS->hd10_or_x14,
                 WS->hd11_or_x15, nullptr, W1, 128, 128, 0, H1, 0, 0, 0, 0, H1, 0, 0, 0, flag_wino_r1_dec(flags), flags, st);
         } else {
-            launch_deconv_192_128(WS->r2_buf0, W->w_up14_1, W->b_up14_1, WS->band_b, 0, H1, W->s_up14_0, W->s_up14_2, flags, st);
+            launch_deconv_192_128(WS->r2_buf0, W->w_up14_1, W->b_up14_1, WS->band_b, H2, W2, W1, 0, H1, W->s_up14_0, W->s_up14_2, flags, st);
             launch_s1_single<true, true, false, false>(WS->x11_full, W->w_res14_1, W->b_res14_1, nullptr,
                 WS->band_c, nullptr, W1, 128, 128, 0, H1, 0, 0, 0, H1, 0, 0, 0, W->s_res14_0, W->s_res14_2, flags, st);
             launch_s1_joined<true, false>(WS->band_b, WS->band_c, W->w_j_x14_dir, W->u_j_x14_wino, W->b_j_x14, WS->x11_full,
                 WS->hd10_or_x14, nullptr, W1, 128, 128, 0, H1, 0, 0, 0, 0, H1, 0, 0, 0, flag_wino_r1_dec(flags), flags, st);
-            launch_deconv_192_128(WS->r2_buf1, W->w_up15_1, W->b_up15_1, WS->band_b, 0, H1, W->s_up15_0, W->s_up15_2, flags, st);
+            launch_deconv_192_128(WS->r2_buf1, W->w_up15_1, W->b_up15_1, WS->band_b, H2, W2, W1, 0, H1, W->s_up15_0, W->s_up15_2, flags, st);
             launch_s1_single<true, true, false, false>(WS->hd10_or_x14, W->w_res15_1, W->b_res15_1, nullptr,
                 WS->band_c, nullptr, W1, 128, 128, 0, H1, 0, 0, 0, H1, 0, 0, 0, W->s_res15_0, W->s_res15_2, flags, st);
             launch_s1_joined<true, false>(WS->band_b, WS->band_c, W->w_j_x15_dir, W->u_j_x15_wino, W->b_j_x15, WS->hd10_or_x14,
@@ -2074,12 +2172,12 @@ __declspec(dllexport) int gridnet_l2_stage2c_band(
     const int r2_lo = clamp_i(y0 - 2, 0, H1), r2_hi = clamp_i(y1 + 2, 0, H1);
     const int r3_lo = clamp_i(y0 - 3, 0, H1), r3_hi = clamp_i(y1 + 3, 0, H1);
 
-    launch_deconv_192_128(WS->r2_buf0, W->w_up14_1, W->b_up14_1, WS->band_b, r3_lo, r3_hi, W->s_up14_0, W->s_up14_2, flags, st);
+    launch_deconv_192_128(WS->r2_buf0, W->w_up14_1, W->b_up14_1, WS->band_b, H2, W2, W1, r3_lo, r3_hi, W->s_up14_0, W->s_up14_2, flags, st);
     launch_s1_single<true, true, false, false>(WS->x11_full, W->w_res14_1, W->b_res14_1, nullptr,
         WS->band_c, nullptr, W1, 128, 128, r3_lo, r3_hi, r3_lo, 0, 0, H1, 0, 0, 0, W->s_res14_0, W->s_res14_2, flags, st);
     launch_s1_joined<true, true>(WS->band_b, WS->band_c, W->w_j_x14_dir, W->u_j_x14_wino, W->b_j_x14, WS->x11_full,
         WS->band_d, WS->hd10_or_x14, W1, 128, 128, r2_lo, r2_hi, r2_lo, r3_lo, r3_lo, r3_lo, r3_hi, 0, y0, y1, flag_wino_r1_dec(flags), flags, st);
-    launch_deconv_192_128(WS->r2_buf1, W->w_up15_1, W->b_up15_1, WS->band_b, r1_lo, r1_hi, W->s_up15_0, W->s_up15_2, flags, st);
+    launch_deconv_192_128(WS->r2_buf1, W->w_up15_1, W->b_up15_1, WS->band_b, H2, W2, W1, r1_lo, r1_hi, W->s_up15_0, W->s_up15_2, flags, st);
     launch_s1_single<true, true, false, false>(WS->band_d, W->w_res15_1, W->b_res15_1, nullptr,
         WS->band_c, nullptr, W1, 128, 128, r1_lo, r1_hi, r1_lo, r2_lo, r2_lo, r2_hi, 0, 0, 0, W->s_res15_0, W->s_res15_2, flags, st);
     launch_s1_joined<true, false>(WS->band_b, WS->band_c, W->w_j_x15_dir, W->u_j_x15_wino, W->b_j_x15, WS->band_d,
@@ -2088,27 +2186,31 @@ __declspec(dllexport) int gridnet_l2_stage2c_band(
     return (int)cudaGetLastError();
 }
 
-// Stage 3: Row 0 Dec + tail_prefix for coarse range [tf_lo, tf_hi) (0 <= tf_lo < tf_hi <= 544).
+// Stage 3: Row 0 Dec + tail_prefix for coarse range [tf_lo, tf_hi) (0 <= tf_lo < tf_hi <= H0).
 // Reads: X14 (hd10_or_x14), X15 (hd11_or_x15), X01 (x01_full)
 // Writes: tail_feat[tf_lo..tf_hi] into out_ptr with base out_y_base (tf_lo for L2-chained band, 0 for full tail_feat!)
-__declspec(dllexport) int gridnet_l2_stage3_band(
-    const gnet::GridNetWeights* W, const gnet::GridNetWorkspace* WS,
+__declspec(dllexport) int gridnet_l2_stage3_band_v2(
+    const gnet::GridNetWeights* W, const gnet::GridNetWorkspaceV2* WS,
     int tf_lo, int tf_hi, void* out_ptr, int out_y_base, int flags, void* stream_ptr) {
     using namespace gnet;
+    if (!W || !valid_ws_v2(WS) || !out_ptr) return (int)cudaErrorInvalidValue;
+    const int H0 = WS->H0, W0 = WS->W0;
+    if (tf_lo < 0 || tf_hi > H0 || tf_lo >= tf_hi || out_y_base < 0 || out_y_base > tf_lo)
+        return (int)cudaErrorInvalidValue;
     cudaStream_t st = reinterpret_cast<cudaStream_t>(stream_ptr);
-    constexpr int H0 = 544, W0 = 960;
+    const int H1 = H0 >> 1, W1 = W0 >> 1;
 
     const int r1_lo = clamp_i((tf_lo - 1) & ~1, 0, H0), r1_hi = clamp_i((tf_hi + 2) & ~1, 0, H0);
     const int r2_lo = clamp_i(r1_lo - 1, 0, H0),        r2_hi = clamp_i(r1_hi + 1, 0, H0);
     const int r3_lo = clamp_i((r2_lo - 1) & ~1, 0, H0), r3_hi = clamp_i((r2_hi + 2) & ~1, 0, H0);
     const int r4_lo = clamp_i(r3_lo - 1, 0, H0),        r4_hi = clamp_i(r3_hi + 1, 0, H0);
 
-    launch_deconv_128_64(WS->hd10_or_x14, W->w_up04_1, W->b_up04_1, WS->band_b, r4_lo, r4_hi, W->s_up04_0, W->s_up04_2, flags, st);
+    launch_deconv_128_64(WS->hd10_or_x14, W->w_up04_1, W->b_up04_1, WS->band_b, H1, W1, W0, r4_lo, r4_hi, W->s_up04_0, W->s_up04_2, flags, st);
     launch_s1_single<true, true, false, false>(WS->x01_full, W->w_res04_1, W->b_res04_1, nullptr,
         WS->band_c, nullptr, W0, 64, 64, r4_lo, r4_hi, r4_lo, 0, 0, H0, 0, 0, 0, W->s_res04_0, W->s_res04_2, flags, st);
     launch_s1_joined<true, false>(WS->band_b, WS->band_c, W->w_j_x04_dir, W->u_j_x04_wino, W->b_j_x04, WS->x01_full,
         WS->band_d, nullptr, W0, 64, 64, r3_lo, r3_hi, r3_lo, r4_lo, r4_lo, r4_lo, r4_hi, 0, 0, 0, flag_wino_x04(flags), flags, st);
-    launch_deconv_128_64(WS->hd11_or_x15, W->w_up05_1, W->b_up05_1, WS->band_b, r2_lo, r2_hi, W->s_up05_0, W->s_up05_2, flags, st);
+    launch_deconv_128_64(WS->hd11_or_x15, W->w_up05_1, W->b_up05_1, WS->band_b, H1, W1, W0, r2_lo, r2_hi, W->s_up05_0, W->s_up05_2, flags, st);
     launch_s1_single<true, true, false, false>(WS->band_d, W->w_res05_1, W->b_res05_1, nullptr,
         WS->band_c, nullptr, W0, 64, 64, r2_lo, r2_hi, r2_lo, r3_lo, r3_lo, r3_hi, 0, 0, 0, W->s_res05_0, W->s_res05_2, flags, st);
     launch_s1_joined<true, false>(WS->band_b, WS->band_c, W->w_j_x05_dir, W->u_j_x05_wino, W->b_j_x05, WS->band_d,
@@ -2120,20 +2222,23 @@ __declspec(dllexport) int gridnet_l2_stage3_band(
 }
 
 // ============================================================================
-// 1-Hop L2 Micro-Banded C Exports (only 1-row halo = +1.8% FLOPs, eliminates 1.72 GB DRAM!)
+// 1-Hop L2 Micro-Banded C Exports v2 (only 1-row halo = +1.8% FLOPs)
 //   - All y0, y1 even -> exact 0-LSB bitwise parity vs unbanded B=(1,1,1)!
 // ============================================================================
 
 // 1A: head.1 + head1.1 -> X00 -> WS->band_e[y0..y1] (base 0)
-__declspec(dllexport) int gridnet_l2_r0_head_band(
+__declspec(dllexport) int gridnet_l2_r0_head_band_v2(
     const void* x0_band, const void* x1_band,
-    const gnet::GridNetWeights* W, const gnet::GridNetWorkspace* WS,
+    const gnet::GridNetWeights* W, const gnet::GridNetWorkspaceV2* WS,
     int y0, int y1, int y_in_base, int x0_preact, int x1_preact, int flags, void* stream_ptr) {
     using namespace gnet;
-    cudaStream_t st = reinterpret_cast<cudaStream_t>(stream_ptr);
-    constexpr int H0 = 544, W0 = 960;
+    if (!x0_band || !x1_band || !W || !valid_ws_v2(WS)) return (int)cudaErrorInvalidValue;
+    const int H0 = WS->H0, W0 = WS->W0;
+    if (y0 < 0 || y1 > H0 || y0 >= y1 || (y0 & 1) != 0 || (y1 & 1) != 0) return (int)cudaErrorInvalidValue;
     const int r_hh_lo = clamp_i(y0 - 1, 0, H0),     r_hh_hi = clamp_i(y1 + 1, 0, H0);
     const int r_in_lo = clamp_i(r_hh_lo - 1, 0, H0), r_in_hi = clamp_i(r_hh_hi + 1, 0, H0);
+    if (y_in_base < 0 || y_in_base > r_in_lo) return (int)cudaErrorInvalidValue;
+    cudaStream_t st = reinterpret_cast<cudaStream_t>(stream_ptr);
 
     {
         dim3 g((W0 + 31) / 32, (r_hh_hi - r_hh_lo + 7) / 8, 1);
@@ -2159,12 +2264,14 @@ __declspec(dllexport) int gridnet_l2_r0_head_band(
 }
 
 // 1B: res01.1(band_e) -> res01.3 + band_e -> x01_full[y0..y1] + down10.1(band_e) -> hd10_or_x14[y0/2..y1/2]
-__declspec(dllexport) int gridnet_l2_r0_res01_band(
-    const gnet::GridNetWeights* W, const gnet::GridNetWorkspace* WS,
+__declspec(dllexport) int gridnet_l2_r0_res01_band_v2(
+    const gnet::GridNetWeights* W, const gnet::GridNetWorkspaceV2* WS,
     int y0, int y1, int flags, void* stream_ptr) {
     using namespace gnet;
+    if (!W || !valid_ws_v2(WS)) return (int)cudaErrorInvalidValue;
+    const int H0 = WS->H0, W0 = WS->W0, W1 = W0 >> 1;
+    if (y0 < 0 || y1 > H0 || y0 >= y1 || (y0 & 1) != 0 || (y1 & 1) != 0) return (int)cudaErrorInvalidValue;
     cudaStream_t st = reinterpret_cast<cudaStream_t>(stream_ptr);
-    constexpr int H0 = 544, W0 = 960, W1 = 480;
     const int r1_lo = clamp_i(y0 - 1, 0, H0), r1_hi = clamp_i(y1 + 1, 0, H0);
 
     launch_s1_single<true, true, false, false>(WS->band_e, W->w_res01_1, W->b_res01_1, nullptr,
@@ -2176,27 +2283,33 @@ __declspec(dllexport) int gridnet_l2_r0_res01_band(
     return (int)cudaGetLastError();
 }
 
-// 1C: down11.1(x01_full) -> hd11_or_x15[0..272]
-__declspec(dllexport) int gridnet_l2_r0_down11_full(
-    const gnet::GridNetWeights* W, const gnet::GridNetWorkspace* WS,
+// 1C: down11.1(x01_full) -> hd11_or_x15[0..H1]
+__declspec(dllexport) int gridnet_l2_r0_down11_full_v2(
+    const gnet::GridNetWeights* W, const gnet::GridNetWorkspaceV2* WS,
     int flags, void* stream_ptr) {
     using namespace gnet;
+    if (!W || !valid_ws_v2(WS)) return (int)cudaErrorInvalidValue;
     cudaStream_t st = reinterpret_cast<cudaStream_t>(stream_ptr);
+    const int H0 = WS->H0, W0 = WS->W0, H1 = H0 >> 1, W1 = W0 >> 1;
     launch_s2_down(WS->x01_full, W->w_d11_1, W->w_d11_poly, W->b_d11_1, WS->hd11_or_x15,
-        960, 480, 64, 128, 0, 272, 0, 0, 0, 544, W->s_d11_0, W->s_d11_2, flags, st);
+        W0, W1, 64, 128, 0, H1, 0, 0, 0, H0, W->s_d11_0, W->s_d11_2, flags, st);
     return (int)cudaGetLastError();
 }
 
 // 2A-head: head2.1(x2_band) -> X10 -> WS->band_c[y0..y1] (base 0)
-__declspec(dllexport) int gridnet_l2_r1_head_band(
+__declspec(dllexport) int gridnet_l2_r1_head_band_v2(
     const void* x2_band,
-    const gnet::GridNetWeights* W, const gnet::GridNetWorkspace* WS,
+    const gnet::GridNetWeights* W, const gnet::GridNetWorkspaceV2* WS,
     int y0, int y1, int y_in_base, int x2_preact, int flags, void* stream_ptr) {
     using namespace gnet;
-    cudaStream_t st = reinterpret_cast<cudaStream_t>(stream_ptr);
-    constexpr int H1 = 272, W1 = 480;
+    if (!x2_band || !W || !valid_ws_v2(WS)) return (int)cudaErrorInvalidValue;
+    const int H0 = WS->H0, W0 = WS->W0;
+    const int H1 = H0 >> 1, W1 = W0 >> 1;
+    if (y0 < 0 || y1 > H1 || y0 >= y1 || (y0 & 1) != 0 || (y1 & 1) != 0) return (int)cudaErrorInvalidValue;
     const int r_hh2_lo = clamp_i(y0 - 1, 0, H1),       r_hh2_hi = clamp_i(y1 + 1, 0, H1);
     const int r_in2_lo = clamp_i(r_hh2_lo - 1, 0, H1), r_in2_hi = clamp_i(r_hh2_hi + 1, 0, H1);
+    if (y_in_base < 0 || y_in_base > r_in2_lo) return (int)cudaErrorInvalidValue;
+    cudaStream_t st = reinterpret_cast<cudaStream_t>(stream_ptr);
 
     if (x2_preact)
         launch_s1_single<false, true, false, false>((const __half*)x2_band, W->w_head2_1, W->b_head2_1, nullptr,
@@ -2211,12 +2324,14 @@ __declspec(dllexport) int gridnet_l2_r1_head_band(
 }
 
 // 2A-rest: down20.1(band_c) -> r2_buf0, res11.1(band_c) -> band_b, X11 -> x11_full, down21.1(x11_full) -> r2_buf1 (full B=1, 0% halo!)
-__declspec(dllexport) int gridnet_l2_r1_enc_rest(
-    const gnet::GridNetWeights* W, const gnet::GridNetWorkspace* WS,
+__declspec(dllexport) int gridnet_l2_r1_enc_rest_v2(
+    const gnet::GridNetWeights* W, const gnet::GridNetWorkspaceV2* WS,
     int flags, void* stream_ptr) {
     using namespace gnet;
+    if (!W || !valid_ws_v2(WS)) return (int)cudaErrorInvalidValue;
     cudaStream_t st = reinterpret_cast<cudaStream_t>(stream_ptr);
-    constexpr int H1 = 272, W1 = 480, W2 = 240;
+    const int H0 = WS->H0, W0 = WS->W0;
+    const int H1 = H0 >> 1, W1 = W0 >> 1, W2 = W0 >> 2;
 
     launch_s2_down(WS->band_c, W->w_d20_1, W->w_d20_poly, W->b_d20_1, WS->r2_buf0,
         W1, W2, 128, 192, 0, H1 >> 1, 0, 0, 0, H1, W->s_d20_0, W->s_d20_2, flags, st);
@@ -2230,15 +2345,17 @@ __declspec(dllexport) int gridnet_l2_r1_enc_rest(
 }
 
 // 3A: up04.1(hd10_or_x14) + res04.1(x01_full) -> X04 -> WS->band_d[y0..y1] (base 0)
-__declspec(dllexport) int gridnet_l2_r0_dec04_band(
-    const gnet::GridNetWeights* W, const gnet::GridNetWorkspace* WS,
+__declspec(dllexport) int gridnet_l2_r0_dec04_band_v2(
+    const gnet::GridNetWeights* W, const gnet::GridNetWorkspaceV2* WS,
     int y0, int y1, int flags, void* stream_ptr) {
     using namespace gnet;
+    if (!W || !valid_ws_v2(WS)) return (int)cudaErrorInvalidValue;
+    const int H0 = WS->H0, W0 = WS->W0, H1 = H0 >> 1, W1 = W0 >> 1;
+    if (y0 < 0 || y1 > H0 || y0 >= y1 || (y0 & 1) != 0 || (y1 & 1) != 0) return (int)cudaErrorInvalidValue;
     cudaStream_t st = reinterpret_cast<cudaStream_t>(stream_ptr);
-    constexpr int H0 = 544, W0 = 960;
     const int r1_lo = clamp_i(y0 - 1, 0, H0), r1_hi = clamp_i(y1 + 1, 0, H0);
 
-    launch_deconv_128_64(WS->hd10_or_x14, W->w_up04_1, W->b_up04_1, WS->band_b, r1_lo, r1_hi, W->s_up04_0, W->s_up04_2, flags, st);
+    launch_deconv_128_64(WS->hd10_or_x14, W->w_up04_1, W->b_up04_1, WS->band_b, H1, W1, W0, r1_lo, r1_hi, W->s_up04_0, W->s_up04_2, flags, st);
     launch_s1_single<true, true, false, false>(WS->x01_full, W->w_res04_1, W->b_res04_1, nullptr,
         WS->band_c, nullptr, W0, 64, 64, r1_lo, r1_hi, r1_lo, 0, 0, H0, 0, 0, 0, W->s_res04_0, W->s_res04_2, flags, st);
     launch_s1_joined<true, false>(WS->band_b, WS->band_c, W->w_j_x04_dir, W->u_j_x04_wino, W->b_j_x04, WS->x01_full,
@@ -2247,15 +2364,17 @@ __declspec(dllexport) int gridnet_l2_r0_dec04_band(
 }
 
 // 3B: up05.1(hd11_or_x15) + res05.1(band_d) -> X05 -> WS->band_e[y0..y1] (base 0)
-__declspec(dllexport) int gridnet_l2_r0_dec05_band(
-    const gnet::GridNetWeights* W, const gnet::GridNetWorkspace* WS,
+__declspec(dllexport) int gridnet_l2_r0_dec05_band_v2(
+    const gnet::GridNetWeights* W, const gnet::GridNetWorkspaceV2* WS,
     int y0, int y1, int flags, void* stream_ptr) {
     using namespace gnet;
+    if (!W || !valid_ws_v2(WS)) return (int)cudaErrorInvalidValue;
+    const int H0 = WS->H0, W0 = WS->W0, H1 = H0 >> 1, W1 = W0 >> 1;
+    if (y0 < 0 || y1 > H0 || y0 >= y1 || (y0 & 1) != 0 || (y1 & 1) != 0) return (int)cudaErrorInvalidValue;
     cudaStream_t st = reinterpret_cast<cudaStream_t>(stream_ptr);
-    constexpr int H0 = 544, W0 = 960;
     const int r1_lo = clamp_i(y0 - 1, 0, H0), r1_hi = clamp_i(y1 + 1, 0, H0);
 
-    launch_deconv_128_64(WS->hd11_or_x15, W->w_up05_1, W->b_up05_1, WS->band_b, r1_lo, r1_hi, W->s_up05_0, W->s_up05_2, flags, st);
+    launch_deconv_128_64(WS->hd11_or_x15, W->w_up05_1, W->b_up05_1, WS->band_b, H1, W1, W0, r1_lo, r1_hi, W->s_up05_0, W->s_up05_2, flags, st);
     launch_s1_single<true, true, false, false>(WS->band_d, W->w_res05_1, W->b_res05_1, nullptr,
         WS->band_c, nullptr, W0, 64, 64, r1_lo, r1_hi, r1_lo, 0, 0, H0, 0, 0, 0, W->s_res05_0, W->s_res05_2, flags, st);
     launch_s1_joined<true, false>(WS->band_b, WS->band_c, W->w_j_x05_dir, W->u_j_x05_wino, W->b_j_x05, WS->band_d,
@@ -2263,22 +2382,25 @@ __declspec(dllexport) int gridnet_l2_r0_dec05_band(
     return (int)cudaGetLastError();
 }
 
-// 3AB-Full: up04+res04 -> X04 (band_d[0..544]) and up05+res05 -> X05 (band_e[0..544]).
-// Supports 1-band full (flags&512), 3-band 184/184/176 (flags&1024), or 4-band 136-row L2-resident (default)!
-__declspec(dllexport) int gridnet_l2_r0_dec_full(
-    const gnet::GridNetWeights* W, const gnet::GridNetWorkspace* WS,
+// 3AB-Full: up04+res04 -> X04 (band_d[0..H0]) and up05+res05 -> X05 (band_e[0..H0]).
+// Preserves exact 1080p cuts; B=1 full in L2 when single buffer <= 18 MiB; dynamic mult-of-8 bands otherwise!
+__declspec(dllexport) int gridnet_l2_r0_dec_full_v2(
+    const gnet::GridNetWeights* W, const gnet::GridNetWorkspaceV2* WS,
     int flags, void* stream_ptr) {
     using namespace gnet;
+    if (!W || !valid_ws_v2(WS)) return (int)cudaErrorInvalidValue;
     cudaStream_t st = reinterpret_cast<cudaStream_t>(stream_ptr);
-    constexpr int H0 = 544, W0 = 960;
+    const int H0 = WS->H0, W0 = WS->W0, H1 = H0 >> 1, W1 = W0 >> 1;
+    const bool is_1080p = (H0 == 544 && W0 == 960);
+    const int step = pick_r0_band_step(H0, W0);
 
-    if (flags & 512) {
+    if ((flags & 512) || (!is_1080p && step >= H0)) {
         cudaError_t first_err = cudaSuccess;
         if (can_overlap(WS, flags)) {
             cudaStream_t aux = reinterpret_cast<cudaStream_t>(WS->aux_stream);
             record_first_err(first_err, fork_aux(WS, st));
             if (first_err != cudaSuccess) return (int)first_err;
-            launch_deconv_128_64(WS->hd10_or_x14, W->w_up04_1, W->b_up04_1, WS->band_b, 0, H0, W->s_up04_0, W->s_up04_2, flags, aux);
+            launch_deconv_128_64(WS->hd10_or_x14, W->w_up04_1, W->b_up04_1, WS->band_b, H1, W1, W0, 0, H0, W->s_up04_0, W->s_up04_2, flags, aux);
             launch_s1_single<true, true, false, false>(WS->x01_full, W->w_res04_1, W->b_res04_1, nullptr,
                 WS->band_c, nullptr, W0, 64, 64, 0, H0, 0, 0, 0, H0, 0, 0, 0, W->s_res04_0, W->s_res04_2, flags, st);
             record_first_err(first_err, cudaGetLastError());
@@ -2291,7 +2413,7 @@ __declspec(dllexport) int gridnet_l2_r0_dec_full(
 
             record_first_err(first_err, fork_aux(WS, st));
             if (first_err != cudaSuccess) return (int)first_err;
-            launch_deconv_128_64(WS->hd11_or_x15, W->w_up05_1, W->b_up05_1, WS->band_b, 0, H0, W->s_up05_0, W->s_up05_2, flags, aux);
+            launch_deconv_128_64(WS->hd11_or_x15, W->w_up05_1, W->b_up05_1, WS->band_b, H1, W1, W0, 0, H0, W->s_up05_0, W->s_up05_2, flags, aux);
             launch_s1_single<true, true, false, false>(WS->band_d, W->w_res05_1, W->b_res05_1, nullptr,
                 WS->band_c, nullptr, W0, 64, 64, 0, H0, 0, 0, 0, H0, 0, 0, 0, W->s_res05_0, W->s_res05_2, flags, st);
             record_first_err(first_err, cudaGetLastError());
@@ -2300,13 +2422,13 @@ __declspec(dllexport) int gridnet_l2_r0_dec_full(
             launch_s1_joined<true, false>(WS->band_b, WS->band_c, W->w_j_x05_dir, W->u_j_x05_wino, W->b_j_x05, WS->band_d,
                 WS->band_e, nullptr, W0, 64, 64, 0, H0, 0, 0, 0, 0, H0, 0, 0, 0, flag_wino_x05(flags), flags, st);
         } else {
-            launch_deconv_128_64(WS->hd10_or_x14, W->w_up04_1, W->b_up04_1, WS->band_b, 0, H0, W->s_up04_0, W->s_up04_2, flags, st);
+            launch_deconv_128_64(WS->hd10_or_x14, W->w_up04_1, W->b_up04_1, WS->band_b, H1, W1, W0, 0, H0, W->s_up04_0, W->s_up04_2, flags, st);
             launch_s1_single<true, true, false, false>(WS->x01_full, W->w_res04_1, W->b_res04_1, nullptr,
                 WS->band_c, nullptr, W0, 64, 64, 0, H0, 0, 0, 0, H0, 0, 0, 0, W->s_res04_0, W->s_res04_2, flags, st);
             launch_s1_joined<true, false>(WS->band_b, WS->band_c, W->w_j_x04_dir, W->u_j_x04_wino, W->b_j_x04, WS->x01_full,
                 WS->band_d, nullptr, W0, 64, 64, 0, H0, 0, 0, 0, 0, H0, 0, 0, 0, flag_wino_x04(flags), flags, st);
 
-            launch_deconv_128_64(WS->hd11_or_x15, W->w_up05_1, W->b_up05_1, WS->band_b, 0, H0, W->s_up05_0, W->s_up05_2, flags, st);
+            launch_deconv_128_64(WS->hd11_or_x15, W->w_up05_1, W->b_up05_1, WS->band_b, H1, W1, W0, 0, H0, W->s_up05_0, W->s_up05_2, flags, st);
             launch_s1_single<true, true, false, false>(WS->band_d, W->w_res05_1, W->b_res05_1, nullptr,
                 WS->band_c, nullptr, W0, 64, 64, 0, H0, 0, 0, 0, H0, 0, 0, 0, W->s_res05_0, W->s_res05_2, flags, st);
             launch_s1_joined<true, false>(WS->band_b, WS->band_c, W->w_j_x05_dir, W->u_j_x05_wino, W->b_j_x05, WS->band_d,
@@ -2314,7 +2436,7 @@ __declspec(dllexport) int gridnet_l2_r0_dec_full(
         }
         record_first_err(first_err, cudaGetLastError());
         return (int)first_err;
-    } else {
+    } else if (is_1080p) {
         // Exact multiple-of-8 bands: 3-band (184/184/176, +1 deconv CTA row) or 4-band (136/136/136/136, 32.3 MiB L2)
         const int cuts3[4] = {0, 184, 368, 544};
         const int cuts4[5] = {0, 136, 272, 408, 544};
@@ -2323,7 +2445,7 @@ __declspec(dllexport) int gridnet_l2_r0_dec_full(
         for (int b = 0; b < nb; ++b) {
             const int by = cuts[b], by1 = cuts[b + 1];
             const int r1_lo = clamp_i((by - 1) & ~1, 0, H0), r1_hi = clamp_i(by1 + 1, 0, H0);
-            launch_deconv_128_64(WS->hd10_or_x14, W->w_up04_1, W->b_up04_1, WS->band_b, r1_lo, r1_hi, W->s_up04_0, W->s_up04_2, flags, st);
+            launch_deconv_128_64(WS->hd10_or_x14, W->w_up04_1, W->b_up04_1, WS->band_b, H1, W1, W0, r1_lo, r1_hi, W->s_up04_0, W->s_up04_2, flags, st);
             launch_s1_single<true, true, false, false>(WS->x01_full, W->w_res04_1, W->b_res04_1, nullptr,
                 WS->band_c, nullptr, W0, 64, 64, r1_lo, r1_hi, r1_lo, 0, 0, H0, 0, 0, 0, W->s_res04_0, W->s_res04_2, flags, st);
             launch_s1_joined<true, false>(WS->band_b, WS->band_c, W->w_j_x04_dir, W->u_j_x04_wino, W->b_j_x04, WS->x01_full,
@@ -2332,7 +2454,26 @@ __declspec(dllexport) int gridnet_l2_r0_dec_full(
         for (int b = 0; b < nb; ++b) {
             const int by = cuts[b], by1 = cuts[b + 1];
             const int r1_lo = clamp_i((by - 1) & ~1, 0, H0), r1_hi = clamp_i(by1 + 1, 0, H0);
-            launch_deconv_128_64(WS->hd11_or_x15, W->w_up05_1, W->b_up05_1, WS->band_b, r1_lo, r1_hi, W->s_up05_0, W->s_up05_2, flags, st);
+            launch_deconv_128_64(WS->hd11_or_x15, W->w_up05_1, W->b_up05_1, WS->band_b, H1, W1, W0, r1_lo, r1_hi, W->s_up05_0, W->s_up05_2, flags, st);
+            launch_s1_single<true, true, false, false>(WS->band_d, W->w_res05_1, W->b_res05_1, nullptr,
+                WS->band_c, nullptr, W0, 64, 64, r1_lo, r1_hi, r1_lo, 0, 0, H0, 0, 0, 0, W->s_res05_0, W->s_res05_2, flags, st);
+            launch_s1_joined<true, false>(WS->band_b, WS->band_c, W->w_j_x05_dir, W->u_j_x05_wino, W->b_j_x05, WS->band_d,
+                WS->band_e, nullptr, W0, 64, 64, by, by1, 0, r1_lo, r1_lo, r1_lo, r1_hi, 0, 0, 0, flag_wino_x05(flags), flags, st);
+        }
+    } else {
+        for (int by = 0; by < H0; by += step) {
+            const int by1 = (by + step < H0) ? (by + step) : H0;
+            const int r1_lo = clamp_i((by - 1) & ~1, 0, H0), r1_hi = clamp_i(by1 + 1, 0, H0);
+            launch_deconv_128_64(WS->hd10_or_x14, W->w_up04_1, W->b_up04_1, WS->band_b, H1, W1, W0, r1_lo, r1_hi, W->s_up04_0, W->s_up04_2, flags, st);
+            launch_s1_single<true, true, false, false>(WS->x01_full, W->w_res04_1, W->b_res04_1, nullptr,
+                WS->band_c, nullptr, W0, 64, 64, r1_lo, r1_hi, r1_lo, 0, 0, H0, 0, 0, 0, W->s_res04_0, W->s_res04_2, flags, st);
+            launch_s1_joined<true, false>(WS->band_b, WS->band_c, W->w_j_x04_dir, W->u_j_x04_wino, W->b_j_x04, WS->x01_full,
+                WS->band_d, nullptr, W0, 64, 64, by, by1, 0, r1_lo, r1_lo, r1_lo, r1_hi, 0, 0, 0, flag_wino_x04(flags), flags, st);
+        }
+        for (int by = 0; by < H0; by += step) {
+            const int by1 = (by + step < H0) ? (by + step) : H0;
+            const int r1_lo = clamp_i((by - 1) & ~1, 0, H0), r1_hi = clamp_i(by1 + 1, 0, H0);
+            launch_deconv_128_64(WS->hd11_or_x15, W->w_up05_1, W->b_up05_1, WS->band_b, H1, W1, W0, r1_lo, r1_hi, W->s_up05_0, W->s_up05_2, flags, st);
             launch_s1_single<true, true, false, false>(WS->band_d, W->w_res05_1, W->b_res05_1, nullptr,
                 WS->band_c, nullptr, W0, 64, 64, r1_lo, r1_hi, r1_lo, 0, 0, H0, 0, 0, 0, W->s_res05_0, W->s_res05_2, flags, st);
             launch_s1_joined<true, false>(WS->band_b, WS->band_c, W->w_j_x05_dir, W->u_j_x05_wino, W->b_j_x05, WS->band_d,
@@ -2343,31 +2484,36 @@ __declspec(dllexport) int gridnet_l2_r0_dec_full(
 }
 
 // 3C: tail_pre(band_e) -> out_ptr[tf_lo..tf_hi] with base out_y_base
-__declspec(dllexport) int gridnet_l2_r0_tail_pre_band(
-    const gnet::GridNetWeights* W, const gnet::GridNetWorkspace* WS,
+__declspec(dllexport) int gridnet_l2_r0_tail_pre_band_v2(
+    const gnet::GridNetWeights* W, const gnet::GridNetWorkspaceV2* WS,
     int tf_lo, int tf_hi, void* out_ptr, int out_y_base, int flags, void* stream_ptr) {
     using namespace gnet;
+    if (!W || !valid_ws_v2(WS) || !out_ptr) return (int)cudaErrorInvalidValue;
+    const int H0 = WS->H0, W0 = WS->W0;
+    if (tf_lo < 0 || tf_hi > H0 || tf_lo >= tf_hi || out_y_base < 0 || out_y_base > tf_lo)
+        return (int)cudaErrorInvalidValue;
     cudaStream_t st = reinterpret_cast<cudaStream_t>(stream_ptr);
-    constexpr int H0 = 544, W0 = 960;
     launch_s1_single<false, true, false, false>(WS->band_e, W->w_tail_pre, W->b_tail_pre, nullptr,
         (__half*)out_ptr, nullptr, W0, 64, 64, tf_lo, tf_hi, out_y_base, 0, 0, H0, 0, 0, 0, 0.0f, W->s_tail_pre, flags, st);
     return (int)cudaGetLastError();
 }
 
 // ============================================================================
-// 0%-CTA-Waste 1-Hop Gather->Head L2 Chaining Exports (eliminates 401 MB DRAM!)
+// 0%-CTA-Waste 1-Hop Gather->Head L2 Chaining Exports v2
 // ============================================================================
 
 // L1 1-Hop: head.1(x0_band) -> band_b[y0..y1] (base 0), head1.1(x1_band) -> band_c[y0..y1] (base 0)
-// x0_band & x1_band hold [r_in_lo..r_in_hi) hot in L2 (27 MB at 6 bands)!
-__declspec(dllexport) int gridnet_l2_r0_head0_band(
+__declspec(dllexport) int gridnet_l2_r0_head0_band_v2(
     const void* x0_band,
-    const gnet::GridNetWeights* W, const gnet::GridNetWorkspace* WS,
+    const gnet::GridNetWeights* W, const gnet::GridNetWorkspaceV2* WS,
     int y0, int y1, int y_in_base, int x0_preact, void* stream_ptr) {
     using namespace gnet;
-    cudaStream_t st = reinterpret_cast<cudaStream_t>(stream_ptr);
-    constexpr int H0 = 544, W0 = 960;
+    if (!x0_band || !W || !valid_ws_v2(WS)) return (int)cudaErrorInvalidValue;
+    const int H0 = WS->H0, W0 = WS->W0;
+    if (y0 < 0 || y1 > H0 || y0 >= y1) return (int)cudaErrorInvalidValue;
     const int r_in_lo = clamp_i(y0 - 1, 0, H0), r_in_hi = clamp_i(y1 + 1, 0, H0);
+    if (y_in_base < 0 || y_in_base > r_in_lo) return (int)cudaErrorInvalidValue;
+    cudaStream_t st = reinterpret_cast<cudaStream_t>(stream_ptr);
     dim3 g((W0 + 31) / 32, (y1 - y0 + 7) / 8, 1);
     if (x0_preact)
         conv3x3_head_c16_kernel<false><<<g, 128, 36864, st>>>(
@@ -2380,14 +2526,17 @@ __declspec(dllexport) int gridnet_l2_r0_head0_band(
     return (int)cudaGetLastError();
 }
 
-__declspec(dllexport) int gridnet_l2_r0_head1_band(
+__declspec(dllexport) int gridnet_l2_r0_head1_band_v2(
     const void* x1_band,
-    const gnet::GridNetWeights* W, const gnet::GridNetWorkspace* WS,
+    const gnet::GridNetWeights* W, const gnet::GridNetWorkspaceV2* WS,
     int y0, int y1, int y_in_base, int x1_preact, int flags, void* stream_ptr) {
     using namespace gnet;
-    cudaStream_t st = reinterpret_cast<cudaStream_t>(stream_ptr);
-    constexpr int H0 = 544, W0 = 960;
+    if (!x1_band || !W || !valid_ws_v2(WS)) return (int)cudaErrorInvalidValue;
+    const int H0 = WS->H0, W0 = WS->W0;
+    if (y0 < 0 || y1 > H0 || y0 >= y1) return (int)cudaErrorInvalidValue;
     const int r_in_lo = clamp_i(y0 - 1, 0, H0), r_in_hi = clamp_i(y1 + 1, 0, H0);
+    if (y_in_base < 0 || y_in_base > r_in_lo) return (int)cudaErrorInvalidValue;
+    cudaStream_t st = reinterpret_cast<cudaStream_t>(stream_ptr);
     if (x1_preact)
         launch_s1_single<false, true, false, false>((const __half*)x1_band, W->w_head1_1, W->b_head1_1, nullptr,
             WS->band_c, nullptr, W0, 128, 64, y0, y1, 0, y_in_base, r_in_lo, r_in_hi, 0, 0, 0, 0.0f, W->s_head1_2, flags, st);
@@ -2397,14 +2546,17 @@ __declspec(dllexport) int gridnet_l2_r0_head1_band(
     return (int)cudaGetLastError();
 }
 
-__declspec(dllexport) int gridnet_l2_r0_head_only_band(
+__declspec(dllexport) int gridnet_l2_r0_head_only_band_v2(
     const void* x0_band, const void* x1_band,
-    const gnet::GridNetWeights* W, const gnet::GridNetWorkspace* WS,
+    const gnet::GridNetWeights* W, const gnet::GridNetWorkspaceV2* WS,
     int y0, int y1, int y_in_base, int x0_preact, int x1_preact, int flags, void* stream_ptr) {
     using namespace gnet;
-    cudaStream_t st = reinterpret_cast<cudaStream_t>(stream_ptr);
-    constexpr int H0 = 544, W0 = 960;
+    if (!x0_band || !x1_band || !W || !valid_ws_v2(WS)) return (int)cudaErrorInvalidValue;
+    const int H0 = WS->H0, W0 = WS->W0;
+    if (y0 < 0 || y1 > H0 || y0 >= y1) return (int)cudaErrorInvalidValue;
     const int r_in_lo = clamp_i(y0 - 1, 0, H0), r_in_hi = clamp_i(y1 + 1, 0, H0);
+    if (y_in_base < 0 || y_in_base > r_in_lo) return (int)cudaErrorInvalidValue;
+    cudaStream_t st = reinterpret_cast<cudaStream_t>(stream_ptr);
     {
         dim3 g((W0 + 31) / 32, (y1 - y0 + 7) / 8, 1);
         if (x0_preact)
@@ -2425,13 +2577,15 @@ __declspec(dllexport) int gridnet_l2_r0_head_only_band(
     return (int)cudaGetLastError();
 }
 
-// L1 Post-Head Full: X00(band_b, band_c) -> band_d, down10, res01 (4B if !(flags&64)), down11
-__declspec(dllexport) int gridnet_l2_r0_post_head_full(
-    const gnet::GridNetWeights* W, const gnet::GridNetWorkspace* WS,
+// L1 Post-Head Full: X00(band_b, band_c) -> band_d, down10, res01 (dynamic L2-banded if !(flags&64)), down11
+__declspec(dllexport) int gridnet_l2_r0_post_head_full_v2(
+    const gnet::GridNetWeights* W, const gnet::GridNetWorkspaceV2* WS,
     int flags, void* stream_ptr) {
     using namespace gnet;
+    if (!W || !valid_ws_v2(WS)) return (int)cudaErrorInvalidValue;
     cudaStream_t st = reinterpret_cast<cudaStream_t>(stream_ptr);
-    constexpr int H0 = 544, W0 = 960, W1 = 480;
+    const int H0 = WS->H0, W0 = WS->W0, W1 = W0 >> 1;
+    const int step = pick_r0_band_step(H0, W0);
     cudaError_t first_err = cudaSuccess;
     launch_s1_joined<false, false>(WS->band_b, WS->band_c, W->w_j_x00_dir, W->u_j_x00_wino, W->b_j_x00, nullptr,
         WS->band_d, nullptr, W0, 64, 64, 0, H0, 0, 0, 0, 0, H0, 0, 0, 0, flag_wino_x00(flags), flags, st);
@@ -2448,9 +2602,9 @@ __declspec(dllexport) int gridnet_l2_r0_post_head_full(
         launch_s2_down(WS->band_d, W->w_d10_1, W->w_d10_poly, W->b_d10_1, WS->hd10_or_x14,
             W0, W1, 64, 128, 0, H0 >> 1, 0, 0, 0, H0, W->s_d10_0, W->s_d10_2, flags, st);
     }
-    if (!(flags & 64)) {
-        for (int by = 0; by < H0; by += 136) {
-            int by1 = by + 136;
+    if (!(flags & 64) && step < H0) {
+        for (int by = 0; by < H0; by += step) {
+            int by1 = (by + step < H0) ? (by + step) : H0;
             int r1_lo = clamp_i((by - 1) & ~1, 0, H0), r1_hi = clamp_i(by1 + 1, 0, H0);
             launch_s1_single<true, true, false, false>(WS->band_d, W->w_res01_1, W->b_res01_1, nullptr,
                 WS->band_b, nullptr, W0, 64, 64, r1_lo, r1_hi, r1_lo, 0, 0, H0, 0, 0, 0, W->s_res01_0, W->s_res01_2, flags, st);
@@ -2483,17 +2637,19 @@ __declspec(dllexport) int gridnet_l2_r0_post_head_full(
 }
 
 // L1 Post-X00 Full (for 2-hop gather->head->X00 in band_e!): down10, res01, down11
-__declspec(dllexport) int gridnet_l2_r0_post_x00_full(
-    const gnet::GridNetWeights* W, const gnet::GridNetWorkspace* WS,
+__declspec(dllexport) int gridnet_l2_r0_post_x00_full_v2(
+    const gnet::GridNetWeights* W, const gnet::GridNetWorkspaceV2* WS,
     int flags, void* stream_ptr) {
     using namespace gnet;
+    if (!W || !valid_ws_v2(WS)) return (int)cudaErrorInvalidValue;
     cudaStream_t st = reinterpret_cast<cudaStream_t>(stream_ptr);
-    constexpr int H0 = 544, W0 = 960, W1 = 480;
+    const int H0 = WS->H0, W0 = WS->W0, W1 = W0 >> 1;
+    const int step = pick_r0_band_step(H0, W0);
     launch_s2_down(WS->band_e, W->w_d10_1, W->w_d10_poly, W->b_d10_1, WS->hd10_or_x14,
         W0, W1, 64, 128, 0, H0 >> 1, 0, 0, 0, H0, W->s_d10_0, W->s_d10_2, flags, st);
-    if (!(flags & 64)) {
-        for (int by = 0; by < H0; by += 136) {
-            int by1 = by + 136;
+    if (!(flags & 64) && step < H0) {
+        for (int by = 0; by < H0; by += step) {
+            int by1 = (by + step < H0) ? (by + step) : H0;
             int r1_lo = clamp_i((by - 1) & ~1, 0, H0), r1_hi = clamp_i(by1 + 1, 0, H0);
             launch_s1_single<true, true, false, false>(WS->band_e, W->w_res01_1, W->b_res01_1, nullptr,
                 WS->band_b, nullptr, W0, 64, 64, r1_lo, r1_hi, r1_lo, 0, 0, H0, 0, 0, 0, W->s_res01_0, W->s_res01_2, flags, st);
@@ -2512,14 +2668,18 @@ __declspec(dllexport) int gridnet_l2_r0_post_x00_full(
 }
 
 // L2 1-Hop: head2.1(x2_band) -> band_b[y0..y1] (base 0)
-__declspec(dllexport) int gridnet_l2_r1_head_only_band(
+__declspec(dllexport) int gridnet_l2_r1_head_only_band_v2(
     const void* x2_band,
-    const gnet::GridNetWeights* W, const gnet::GridNetWorkspace* WS,
+    const gnet::GridNetWeights* W, const gnet::GridNetWorkspaceV2* WS,
     int y0, int y1, int y_in_base, int x2_preact, int flags, void* stream_ptr) {
     using namespace gnet;
-    cudaStream_t st = reinterpret_cast<cudaStream_t>(stream_ptr);
-    constexpr int H1 = 272, W1 = 480;
+    if (!x2_band || !W || !valid_ws_v2(WS)) return (int)cudaErrorInvalidValue;
+    const int H0 = WS->H0, W0 = WS->W0;
+    const int H1 = H0 >> 1, W1 = W0 >> 1;
+    if (y0 < 0 || y1 > H1 || y0 >= y1) return (int)cudaErrorInvalidValue;
     const int r_in_lo = clamp_i(y0 - 1, 0, H1), r_in_hi = clamp_i(y1 + 1, 0, H1);
+    if (y_in_base < 0 || y_in_base > r_in_lo) return (int)cudaErrorInvalidValue;
+    cudaStream_t st = reinterpret_cast<cudaStream_t>(stream_ptr);
     if (x2_preact)
         launch_s1_single<false, true, false, false>((const __half*)x2_band, W->w_head2_1, W->b_head2_1, nullptr,
             WS->band_b, nullptr, W1, 256, 128, y0, y1, 0, y_in_base, r_in_lo, r_in_hi, 0, 0, 0, 0.0f, W->s_head2_2, flags, st);
@@ -2530,12 +2690,14 @@ __declspec(dllexport) int gridnet_l2_r1_head_only_band(
 }
 
 // L2 Post-Head Full: X10(hd10, band_b) -> band_c, down20, res11, X11, down21
-__declspec(dllexport) int gridnet_l2_r1_post_head_full(
-    const gnet::GridNetWeights* W, const gnet::GridNetWorkspace* WS,
+__declspec(dllexport) int gridnet_l2_r1_post_head_full_v2(
+    const gnet::GridNetWeights* W, const gnet::GridNetWorkspaceV2* WS,
     int flags, void* stream_ptr) {
     using namespace gnet;
+    if (!W || !valid_ws_v2(WS)) return (int)cudaErrorInvalidValue;
     cudaStream_t st = reinterpret_cast<cudaStream_t>(stream_ptr);
-    constexpr int H1 = 272, W1 = 480, W2 = 240;
+    const int H0 = WS->H0, W0 = WS->W0;
+    const int H1 = H0 >> 1, W1 = W0 >> 1, W2 = W0 >> 2;
     cudaError_t first_err = cudaSuccess;
     launch_s1_joined<false, false>(WS->hd10_or_x14, WS->band_b, W->w_j_x10_dir, W->u_j_x10_wino, W->b_j_x10, nullptr,
         WS->band_c, nullptr, W1, 128, 128, 0, H1, 0, 0, 0, 0, H1, 0, 0, 0, flag_wino_r1_enc(flags), flags, st);
@@ -2564,6 +2726,204 @@ __declspec(dllexport) int gridnet_l2_r1_post_head_full(
     record_first_err(first_err, cudaGetLastError());
     if (ovl) record_first_err(first_err, join_aux(WS, st));
     return (int)first_err;
+}
+
+// ============================================================================
+// Backward-Compatible Legacy 120-Byte Workspace C Exports (fixed 1080p 544x960)
+// ============================================================================
+__declspec(dllexport) int gridnet_l2_stage1_band(
+    const void* x0_band, const void* x1_band,
+    const gnet::GridNetWeights* W, const gnet::GridNetWorkspace* WS,
+    int y0, int y1, int y_in_base, int x0_preact, int x1_preact, int flags, void* stream_ptr) {
+    if (!WS) return (int)cudaErrorInvalidValue;
+    gnet::GridNetWorkspaceV2 v2 = gnet::make_legacy_ws_v2(WS);
+    return gridnet_l2_stage1_band_v2(x0_band, x1_band, W, &v2, y0, y1, y_in_base, x0_preact, x1_preact, flags, stream_ptr);
+}
+
+__declspec(dllexport) int gridnet_l2_stage2a_band(
+    const void* x2_band,
+    const gnet::GridNetWeights* W, const gnet::GridNetWorkspace* WS,
+    int y0, int y1, int y_in_base, int x2_preact, int flags, void* stream_ptr) {
+    if (!WS) return (int)cudaErrorInvalidValue;
+    gnet::GridNetWorkspaceV2 v2 = gnet::make_legacy_ws_v2(WS);
+    return gridnet_l2_stage2a_band_v2(x2_band, W, &v2, y0, y1, y_in_base, x2_preact, flags, stream_ptr);
+}
+
+__declspec(dllexport) int gridnet_l2_r2_head3_only(
+    const void* x3_full,
+    const gnet::GridNetWeights* W, const gnet::GridNetWorkspace* WS,
+    int x3_preact, int flags, void* stream_ptr) {
+    if (!WS) return (int)cudaErrorInvalidValue;
+    gnet::GridNetWorkspaceV2 v2 = gnet::make_legacy_ws_v2(WS);
+    return gridnet_l2_r2_head3_only_v2(x3_full, W, &v2, x3_preact, flags, stream_ptr);
+}
+
+__declspec(dllexport) int gridnet_l2_stage2b_row2(
+    const void* x3_full,
+    const gnet::GridNetWeights* W, const gnet::GridNetWorkspace* WS,
+    int x3_preact, int flags, void* stream_ptr) {
+    if (!WS) return (int)cudaErrorInvalidValue;
+    gnet::GridNetWorkspaceV2 v2 = gnet::make_legacy_ws_v2(WS);
+    return gridnet_l2_stage2b_row2_v2(x3_full, W, &v2, x3_preact, flags, stream_ptr);
+}
+
+__declspec(dllexport) int gridnet_l2_stage2bc_fused(
+    const void* x3_full,
+    const gnet::GridNetWeights* W, const gnet::GridNetWorkspace* WS,
+    int x3_preact, int flags, void* stream_ptr) {
+    if (!WS) return (int)cudaErrorInvalidValue;
+    gnet::GridNetWorkspaceV2 v2 = gnet::make_legacy_ws_v2(WS);
+    return gridnet_l2_stage2bc_fused_v2(x3_full, W, &v2, x3_preact, flags, stream_ptr);
+}
+
+__declspec(dllexport) int gridnet_l2_stage2c_band(
+    const gnet::GridNetWeights* W, const gnet::GridNetWorkspace* WS,
+    int y0, int y1, int flags, void* stream_ptr) {
+    if (!WS) return (int)cudaErrorInvalidValue;
+    gnet::GridNetWorkspaceV2 v2 = gnet::make_legacy_ws_v2(WS);
+    return gridnet_l2_stage2c_band_v2(W, &v2, y0, y1, flags, stream_ptr);
+}
+
+__declspec(dllexport) int gridnet_l2_stage3_band(
+    const gnet::GridNetWeights* W, const gnet::GridNetWorkspace* WS,
+    int tf_lo, int tf_hi, void* out_ptr, int out_y_base, int flags, void* stream_ptr) {
+    if (!WS) return (int)cudaErrorInvalidValue;
+    gnet::GridNetWorkspaceV2 v2 = gnet::make_legacy_ws_v2(WS);
+    return gridnet_l2_stage3_band_v2(W, &v2, tf_lo, tf_hi, out_ptr, out_y_base, flags, stream_ptr);
+}
+
+__declspec(dllexport) int gridnet_l2_r0_head_band(
+    const void* x0_band, const void* x1_band,
+    const gnet::GridNetWeights* W, const gnet::GridNetWorkspace* WS,
+    int y0, int y1, int y_in_base, int x0_preact, int x1_preact, int flags, void* stream_ptr) {
+    if (!WS) return (int)cudaErrorInvalidValue;
+    gnet::GridNetWorkspaceV2 v2 = gnet::make_legacy_ws_v2(WS);
+    return gridnet_l2_r0_head_band_v2(x0_band, x1_band, W, &v2, y0, y1, y_in_base, x0_preact, x1_preact, flags, stream_ptr);
+}
+
+__declspec(dllexport) int gridnet_l2_r0_res01_band(
+    const gnet::GridNetWeights* W, const gnet::GridNetWorkspace* WS,
+    int y0, int y1, int flags, void* stream_ptr) {
+    if (!WS) return (int)cudaErrorInvalidValue;
+    gnet::GridNetWorkspaceV2 v2 = gnet::make_legacy_ws_v2(WS);
+    return gridnet_l2_r0_res01_band_v2(W, &v2, y0, y1, flags, stream_ptr);
+}
+
+__declspec(dllexport) int gridnet_l2_r0_down11_full(
+    const gnet::GridNetWeights* W, const gnet::GridNetWorkspace* WS,
+    int flags, void* stream_ptr) {
+    if (!WS) return (int)cudaErrorInvalidValue;
+    gnet::GridNetWorkspaceV2 v2 = gnet::make_legacy_ws_v2(WS);
+    return gridnet_l2_r0_down11_full_v2(W, &v2, flags, stream_ptr);
+}
+
+__declspec(dllexport) int gridnet_l2_r1_head_band(
+    const void* x2_band,
+    const gnet::GridNetWeights* W, const gnet::GridNetWorkspace* WS,
+    int y0, int y1, int y_in_base, int x2_preact, int flags, void* stream_ptr) {
+    if (!WS) return (int)cudaErrorInvalidValue;
+    gnet::GridNetWorkspaceV2 v2 = gnet::make_legacy_ws_v2(WS);
+    return gridnet_l2_r1_head_band_v2(x2_band, W, &v2, y0, y1, y_in_base, x2_preact, flags, stream_ptr);
+}
+
+__declspec(dllexport) int gridnet_l2_r1_enc_rest(
+    const gnet::GridNetWeights* W, const gnet::GridNetWorkspace* WS,
+    int flags, void* stream_ptr) {
+    if (!WS) return (int)cudaErrorInvalidValue;
+    gnet::GridNetWorkspaceV2 v2 = gnet::make_legacy_ws_v2(WS);
+    return gridnet_l2_r1_enc_rest_v2(W, &v2, flags, stream_ptr);
+}
+
+__declspec(dllexport) int gridnet_l2_r0_dec04_band(
+    const gnet::GridNetWeights* W, const gnet::GridNetWorkspace* WS,
+    int y0, int y1, int flags, void* stream_ptr) {
+    if (!WS) return (int)cudaErrorInvalidValue;
+    gnet::GridNetWorkspaceV2 v2 = gnet::make_legacy_ws_v2(WS);
+    return gridnet_l2_r0_dec04_band_v2(W, &v2, y0, y1, flags, stream_ptr);
+}
+
+__declspec(dllexport) int gridnet_l2_r0_dec05_band(
+    const gnet::GridNetWeights* W, const gnet::GridNetWorkspace* WS,
+    int y0, int y1, int flags, void* stream_ptr) {
+    if (!WS) return (int)cudaErrorInvalidValue;
+    gnet::GridNetWorkspaceV2 v2 = gnet::make_legacy_ws_v2(WS);
+    return gridnet_l2_r0_dec05_band_v2(W, &v2, y0, y1, flags, stream_ptr);
+}
+
+__declspec(dllexport) int gridnet_l2_r0_dec_full(
+    const gnet::GridNetWeights* W, const gnet::GridNetWorkspace* WS,
+    int flags, void* stream_ptr) {
+    if (!WS) return (int)cudaErrorInvalidValue;
+    gnet::GridNetWorkspaceV2 v2 = gnet::make_legacy_ws_v2(WS);
+    return gridnet_l2_r0_dec_full_v2(W, &v2, flags, stream_ptr);
+}
+
+__declspec(dllexport) int gridnet_l2_r0_tail_pre_band(
+    const gnet::GridNetWeights* W, const gnet::GridNetWorkspace* WS,
+    int tf_lo, int tf_hi, void* out_ptr, int out_y_base, int flags, void* stream_ptr) {
+    if (!WS) return (int)cudaErrorInvalidValue;
+    gnet::GridNetWorkspaceV2 v2 = gnet::make_legacy_ws_v2(WS);
+    return gridnet_l2_r0_tail_pre_band_v2(W, &v2, tf_lo, tf_hi, out_ptr, out_y_base, flags, stream_ptr);
+}
+
+__declspec(dllexport) int gridnet_l2_r0_head0_band(
+    const void* x0_band,
+    const gnet::GridNetWeights* W, const gnet::GridNetWorkspace* WS,
+    int y0, int y1, int y_in_base, int x0_preact, void* stream_ptr) {
+    if (!WS) return (int)cudaErrorInvalidValue;
+    gnet::GridNetWorkspaceV2 v2 = gnet::make_legacy_ws_v2(WS);
+    return gridnet_l2_r0_head0_band_v2(x0_band, W, &v2, y0, y1, y_in_base, x0_preact, stream_ptr);
+}
+
+__declspec(dllexport) int gridnet_l2_r0_head1_band(
+    const void* x1_band,
+    const gnet::GridNetWeights* W, const gnet::GridNetWorkspace* WS,
+    int y0, int y1, int y_in_base, int x1_preact, int flags, void* stream_ptr) {
+    if (!WS) return (int)cudaErrorInvalidValue;
+    gnet::GridNetWorkspaceV2 v2 = gnet::make_legacy_ws_v2(WS);
+    return gridnet_l2_r0_head1_band_v2(x1_band, W, &v2, y0, y1, y_in_base, x1_preact, flags, stream_ptr);
+}
+
+__declspec(dllexport) int gridnet_l2_r0_head_only_band(
+    const void* x0_band, const void* x1_band,
+    const gnet::GridNetWeights* W, const gnet::GridNetWorkspace* WS,
+    int y0, int y1, int y_in_base, int x0_preact, int x1_preact, int flags, void* stream_ptr) {
+    if (!WS) return (int)cudaErrorInvalidValue;
+    gnet::GridNetWorkspaceV2 v2 = gnet::make_legacy_ws_v2(WS);
+    return gridnet_l2_r0_head_only_band_v2(x0_band, x1_band, W, &v2, y0, y1, y_in_base, x0_preact, x1_preact, flags, stream_ptr);
+}
+
+__declspec(dllexport) int gridnet_l2_r0_post_head_full(
+    const gnet::GridNetWeights* W, const gnet::GridNetWorkspace* WS,
+    int flags, void* stream_ptr) {
+    if (!WS) return (int)cudaErrorInvalidValue;
+    gnet::GridNetWorkspaceV2 v2 = gnet::make_legacy_ws_v2(WS);
+    return gridnet_l2_r0_post_head_full_v2(W, &v2, flags, stream_ptr);
+}
+
+__declspec(dllexport) int gridnet_l2_r0_post_x00_full(
+    const gnet::GridNetWeights* W, const gnet::GridNetWorkspace* WS,
+    int flags, void* stream_ptr) {
+    if (!WS) return (int)cudaErrorInvalidValue;
+    gnet::GridNetWorkspaceV2 v2 = gnet::make_legacy_ws_v2(WS);
+    return gridnet_l2_r0_post_x00_full_v2(W, &v2, flags, stream_ptr);
+}
+
+__declspec(dllexport) int gridnet_l2_r1_head_only_band(
+    const void* x2_band,
+    const gnet::GridNetWeights* W, const gnet::GridNetWorkspace* WS,
+    int y0, int y1, int y_in_base, int x2_preact, int flags, void* stream_ptr) {
+    if (!WS) return (int)cudaErrorInvalidValue;
+    gnet::GridNetWorkspaceV2 v2 = gnet::make_legacy_ws_v2(WS);
+    return gridnet_l2_r1_head_only_band_v2(x2_band, W, &v2, y0, y1, y_in_base, x2_preact, flags, stream_ptr);
+}
+
+__declspec(dllexport) int gridnet_l2_r1_post_head_full(
+    const gnet::GridNetWeights* W, const gnet::GridNetWorkspace* WS,
+    int flags, void* stream_ptr) {
+    if (!WS) return (int)cudaErrorInvalidValue;
+    gnet::GridNetWorkspaceV2 v2 = gnet::make_legacy_ws_v2(WS);
+    return gridnet_l2_r1_post_head_full_v2(W, &v2, flags, stream_ptr);
 }
 
 }  // extern "C"

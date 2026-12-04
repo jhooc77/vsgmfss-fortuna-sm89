@@ -57,6 +57,19 @@ def _scales_cuda_fn():
             lib = ctypes.CDLL(str(dll_path))
         except OSError:
             continue
+        if hasattr(lib, "projection_scales_t_dt_hw"):
+            fn = lib.projection_scales_t_dt_hw
+            fn.argtypes = [
+                ptr, ptr, ptr,      # flow, metric0, metric1
+                ptr, ptr, ptr,      # flow_l1, flow_l2, flow_l3
+                ptr, ptr, ptr,      # metric_l1, metric_l2, metric_l3
+                c_float, ptr,       # t_scalar, d_t_ptr (nullable)
+                c_int, c_int,       # h1, w1
+                c_int, c_int,       # fp32_flow, fp32_metric
+                ptr,                # stream
+            ]
+            fn.restype = c_int
+            return ("c_dt_hw", fn)
         if hasattr(lib, "projection_scales_t_dt"):
             fn = lib.projection_scales_t_dt
             fn.argtypes = [
@@ -89,26 +102,42 @@ def reset_scales_cache() -> None:
     _scales_cuda_fn.cache_clear()
 
 
+def _ceil64(n: int) -> int:
+    return ((int(n) + 63) // 64) * 64
+
+
 def _pack_phase16(full: torch.Tensor) -> torch.Tensor:
-    """Pack [1, 3, 1088, 1920] FP16 into [1, 16, 544, 960] channels_last (HWC8) phase16."""
-    x = full.view(1, 3, 544, 2, 960, 2).permute(0, 2, 4, 3, 5, 1)
-    out = torch.zeros((1, 544, 960, 4, 4), device=full.device, dtype=torch.float16)
-    out[..., :3] = x.reshape(1, 544, 960, 4, 3)
-    return out.reshape(1, 544, 960, 16).permute(0, 3, 1, 2)
+    """Pack [1, 3, H_pad, W_pad] FP16 into [1, 16, H_pad//2, W_pad//2] channels_last (HWC8) phase16."""
+    h_full, w_full = int(full.shape[-2]), int(full.shape[-1])
+    h_half, w_half = h_full // 2, w_full // 2
+    x = full.view(1, 3, h_half, 2, w_half, 2).permute(0, 2, 4, 3, 5, 1)
+    out = torch.zeros((1, h_half, w_half, 4, 4), device=full.device, dtype=torch.float16)
+    out[..., :3] = x.reshape(1, h_half, w_half, 4, 3)
+    return out.reshape(1, h_half, w_half, 16).permute(0, 3, 1, 2)
 
 
 def resize_endpoints(source: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Resize [1, 3, 1080, 1920] RGB to (1088x1920 FP16, 544x960 FP16)."""
+    """Resize [1, 3, H_out, W_out] RGB to (H_pad x W_pad FP16, H_pad//2 x W_pad//2 FP16)."""
+    if source.ndim != 4 or source.shape[0] != 1 or source.shape[1] != 3:
+        raise ValueError(f"Expected [1, 3, H, W] RGB tensor, got {tuple(source.shape)}")
+    h_in, w_in = int(source.shape[2]), int(source.shape[3])
+    if h_in < 128 or w_in < 128 or (h_in & 1) != 0 or (w_in & 1) != 0:
+        raise ValueError(f"Expected even dimensions >= 128x128, got ({h_in}, {w_in})")
+    h_pad, w_pad = _ceil64(h_in), _ceil64(w_in)
+    h_half, w_half = h_pad // 2, w_pad // 2
     clamped = source.float().clamp(0.0, 1.0)
-    full_f32 = F.interpolate(clamped, size=(_H_FULL, _W_FULL), mode="bilinear", align_corners=False)
-    half_f32 = F.interpolate(full_f32, size=(_H_HALF, _W_HALF), mode="bilinear", align_corners=False)
+    if h_pad == h_in and w_pad == w_in:
+        full_f32 = clamped
+    else:
+        full_f32 = F.interpolate(clamped, size=(h_pad, w_pad), mode="bilinear", align_corners=False)
+    half_f32 = F.interpolate(full_f32, size=(h_half, w_half), mode="bilinear", align_corners=False)
     return full_f32.half(), half_f32.half()
 
 
 def resize_endpoints_phase16(
     source: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Resize [1, 3, 1080, 1920] RGB to (phase16 HWC8, 544x960 FP16, ImageNet-norm NHWC)."""
+    """Resize [1, 3, H_out, W_out] RGB to (phase16 HWC8, L1 RGB FP16, ImageNet-norm NHWC)."""
     full, half = resize_endpoints(source)
     phase16 = _pack_phase16(full)
     mean = torch.tensor((0.485, 0.456, 0.406), device=source.device, dtype=torch.float32).view(1, 3, 1, 1)
@@ -125,7 +154,7 @@ def pack_metric(
     bwd: torch.Tensor,
 ) -> torch.Tensor:
     """Legacy fallback packer for NativeMetric (pure PyTorch CUDA, zero Triton)."""
-    h, w = _H_HALF, _W_HALF
+    h, w = int(a.shape[-2]), int(a.shape[-1])
     rgb = torch.cat((a.float(), b.float()), dim=0)
     flow = torch.cat((fwd.float(), bwd.float()), dim=0)
     normalized = torch.cat(
@@ -159,6 +188,11 @@ def pack_metric(
         ),
         dim=1,
     ).half()
+
+
+def _ensure_vec4_aligned(t: torch.Tensor) -> torch.Tensor:
+    align = 4 * t.element_size()
+    return t if (t.data_ptr() % align) == 0 else t.clone()
 
 
 def projection_levels(
@@ -202,11 +236,17 @@ def projection_levels(
             f"metric0 and metric1 must share FP16 or FP32 dtype, got {metric0.dtype} vs {metric1.dtype}"
         )
 
+    if flow.ndim != 4 or flow.shape[:2] != (2, 2):
+        raise ValueError(f"Expected flow shape (2, 2, H1, W1), got {tuple(flow.shape)}")
+    h1, w1 = int(flow.shape[2]), int(flow.shape[3])
+    if h1 <= 0 or w1 <= 0 or (h1 & 3) != 0 or (w1 & 3) != 0:
+        raise ValueError(f"Expected H1, W1 positive multiples of 4, got ({h1}, {w1})")
+    dims = ((h1, w1), (h1 // 2, w1 // 2), (h1 // 4, w1 // 4))
+
     if (
         flow.is_cuda
-        and flow.shape == (2, 2, 544, 960)
-        and metric0.shape == (1, 1, 544, 960)
-        and metric1.shape == (1, 1, 544, 960)
+        and metric0.shape == (1, 1, h1, w1)
+        and metric1.shape == (1, 1, h1, w1)
         and flow.dtype in (torch.float16, torch.float32)
         and metric0.dtype in (torch.float16, torch.float32)
         and metric0.dtype == metric1.dtype
@@ -217,22 +257,30 @@ def projection_levels(
             kind, fn = backend
             if kind == "python":
                 return fn(flow, metric0, metric1, t=t_val, d_t=d_t)
-            if kind == "c_dt" or (kind == "c_scalar" and d_t is None):
-                flows = [flow.new_empty((2, 2, h, w)) for h, w in _DIMS]
-                metrics = [metric0.new_empty((2, 1, h, w)) for h, w in _DIMS]
-                with torch.cuda.device(flow.device):
-                    stream = torch.cuda.current_stream(flow.device)
-                    for tensor in (flow, metric0, metric1, *flows, *metrics):
+            can_c = (
+                kind == "c_dt_hw"
+                or ((h1, w1) == (544, 960) and (kind == "c_dt" or (kind == "c_scalar" and d_t is None)))
+            )
+            if can_c:
+                flow_in = _ensure_vec4_aligned(flow)
+                m0_in = _ensure_vec4_aligned(metric0)
+                m1_in = _ensure_vec4_aligned(metric1)
+                dt_in = None if d_t is None else (d_t if (d_t.data_ptr() % 4) == 0 else d_t.clone())
+                flows = [flow_in.new_empty((2, 2, h, w)) for h, w in dims]
+                metrics = [m0_in.new_empty((2, 1, h, w)) for h, w in dims]
+                with torch.cuda.device(flow_in.device):
+                    stream = torch.cuda.current_stream(flow_in.device)
+                    for tensor in (flow_in, m0_in, m1_in, *flows, *metrics):
                         tensor.record_stream(stream)
-                    if d_t is not None:
-                        d_t.record_stream(stream)
-                    fp32_flow = int(flow.dtype == torch.float32)
-                    fp32_metric = int(metric0.dtype == torch.float32)
-                    if kind == "c_dt":
+                    if dt_in is not None:
+                        dt_in.record_stream(stream)
+                    fp32_flow = int(flow_in.dtype == torch.float32)
+                    fp32_metric = int(m0_in.dtype == torch.float32)
+                    if kind == "c_dt_hw":
                         rc = fn(
-                            flow.data_ptr(),
-                            metric0.data_ptr(),
-                            metric1.data_ptr(),
+                            flow_in.data_ptr(),
+                            m0_in.data_ptr(),
+                            m1_in.data_ptr(),
                             flows[0].data_ptr(),
                             flows[1].data_ptr(),
                             flows[2].data_ptr(),
@@ -240,16 +288,35 @@ def projection_levels(
                             metrics[1].data_ptr(),
                             metrics[2].data_ptr(),
                             t_val,
-                            d_t.data_ptr() if d_t is not None else 0,
+                            dt_in.data_ptr() if dt_in is not None else 0,
+                            h1,
+                            w1,
+                            fp32_flow,
+                            fp32_metric,
+                            stream.cuda_stream,
+                        )
+                    elif kind == "c_dt":
+                        rc = fn(
+                            flow_in.data_ptr(),
+                            m0_in.data_ptr(),
+                            m1_in.data_ptr(),
+                            flows[0].data_ptr(),
+                            flows[1].data_ptr(),
+                            flows[2].data_ptr(),
+                            metrics[0].data_ptr(),
+                            metrics[1].data_ptr(),
+                            metrics[2].data_ptr(),
+                            t_val,
+                            dt_in.data_ptr() if dt_in is not None else 0,
                             fp32_flow,
                             fp32_metric,
                             stream.cuda_stream,
                         )
                     else:
                         rc = fn(
-                            flow.data_ptr(),
-                            metric0.data_ptr(),
-                            metric1.data_ptr(),
+                            flow_in.data_ptr(),
+                            m0_in.data_ptr(),
+                            m1_in.data_ptr(),
                             flows[0].data_ptr(),
                             flows[1].data_ptr(),
                             flows[2].data_ptr(),
@@ -279,10 +346,10 @@ def projection_levels(
         f1 = torch.cat((f0 * t_val, f1_b * (1.0 - t_val)), dim=0)
         m1 = torch.cat((metric0 * t_val, metric1 * (1.0 - t_val)), dim=0)
 
-    f2 = F.interpolate(f1, size=(272, 480), mode="bilinear", align_corners=False) * 0.5
-    f3 = F.interpolate(f1, size=(136, 240), mode="bilinear", align_corners=False) * 0.25
-    m2 = F.interpolate(m1, size=(272, 480), mode="bilinear", align_corners=False)
-    m3 = F.interpolate(m1, size=(136, 240), mode="bilinear", align_corners=False)
+    f2 = F.interpolate(f1, size=dims[1], mode="bilinear", align_corners=False) * 0.5
+    f3 = F.interpolate(f1, size=dims[2], mode="bilinear", align_corners=False) * 0.25
+    m2 = F.interpolate(m1, size=dims[1], mode="bilinear", align_corners=False)
+    m3 = F.interpolate(m1, size=dims[2], mode="bilinear", align_corners=False)
     return [
         (*f1.chunk(2), *m1.chunk(2)),
         (*f2.chunk(2), *m2.chunk(2)),

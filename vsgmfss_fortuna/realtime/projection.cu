@@ -409,42 +409,72 @@ template <>
 __device__ __forceinline__ float float_to_t<float>(float v) { return v; }
 
 template <class T>
-__device__ __forceinline__ void load4_t(const T* ptr, T (&dst)[4]);
+__device__ __forceinline__ void load4_vec_t(const T* ptr, T (&dst)[4]);
 
 template <>
-__device__ __forceinline__ void load4_t<half>(const half* ptr, half (&dst)[4]) {
+__device__ __forceinline__ void load4_vec_t<half>(const half* ptr, half (&dst)[4]) {
     uint2 v = *reinterpret_cast<const uint2*>(ptr);
     *reinterpret_cast<uint2*>(dst) = v;
 }
 template <>
-__device__ __forceinline__ void load4_t<float>(const float* ptr, float (&dst)[4]) {
+__device__ __forceinline__ void load4_vec_t<float>(const float* ptr, float (&dst)[4]) {
     float4 v = *reinterpret_cast<const float4*>(ptr);
     dst[0] = v.x; dst[1] = v.y; dst[2] = v.z; dst[3] = v.w;
 }
 
 template <class T>
-__device__ __forceinline__ void store4_t(T* ptr, const T (&src)[4]);
+__device__ __forceinline__ void store4_vec_t(T* ptr, const T (&src)[4]);
 
 template <>
-__device__ __forceinline__ void store4_t<half>(half* ptr, const half (&src)[4]) {
+__device__ __forceinline__ void store4_vec_t<half>(half* ptr, const half (&src)[4]) {
     *reinterpret_cast<uint2*>(ptr) = *reinterpret_cast<const uint2*>(src);
 }
 template <>
-__device__ __forceinline__ void store4_t<float>(float* ptr, const float (&src)[4]) {
+__device__ __forceinline__ void store4_vec_t<float>(float* ptr, const float (&src)[4]) {
     *reinterpret_cast<float4*>(ptr) = make_float4(src[0], src[1], src[2], src[3]);
 }
 
 template <class T>
-__device__ __forceinline__ void store2_t(T* ptr, T a, T b);
+__device__ __forceinline__ void store2_vec_t(T* ptr, T a, T b);
 
 template <>
-__device__ __forceinline__ void store2_t<half>(half* ptr, half a, half b) {
+__device__ __forceinline__ void store2_vec_t<half>(half* ptr, half a, half b) {
     __half2 h = __halves2half2(a, b);
     *reinterpret_cast<uint32_t*>(ptr) = *reinterpret_cast<const uint32_t*>(&h);
 }
 template <>
-__device__ __forceinline__ void store2_t<float>(float* ptr, float a, float b) {
+__device__ __forceinline__ void store2_vec_t<float>(float* ptr, float a, float b) {
     *reinterpret_cast<float2*>(ptr) = make_float2(a, b);
+}
+
+template <class T, bool ALIGNED>
+__device__ __forceinline__ void load4_t(const T* ptr, T (&dst)[4]) {
+    if constexpr (ALIGNED) {
+        load4_vec_t<T>(ptr, dst);
+    } else {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) dst[i] = ptr[i];
+    }
+}
+
+template <class T, bool ALIGNED>
+__device__ __forceinline__ void store4_t(T* ptr, const T (&src)[4]) {
+    if constexpr (ALIGNED) {
+        store4_vec_t<T>(ptr, src);
+    } else {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) ptr[i] = src[i];
+    }
+}
+
+template <class T, bool ALIGNED>
+__device__ __forceinline__ void store2_t(T* ptr, T a, T b) {
+    if constexpr (ALIGNED) {
+        store2_vec_t<T>(ptr, a, b);
+    } else {
+        ptr[0] = a;
+        ptr[1] = b;
+    }
 }
 
 template <class DstT, class SrcT>
@@ -457,14 +487,13 @@ __device__ __forceinline__ float cast_t<float, half>(half v) {
     return __half2float(v);
 }
 
-template <class SrcT, class DstT, bool IS_FLOW>
+template <class SrcT, class DstT, bool IS_FLOW, bool ALIGNED>
 __device__ __forceinline__ void run_scales_plane(
     const SrcT* __restrict__ src,
     DstT* __restrict__ dst_l1,
     DstT* __restrict__ dst_l2,
     DstT* __restrict__ dst_l3,
-    int x3, int y3, float w_t) {
-    constexpr int W1 = 960, W2 = 480, W3 = 240;
+    int x3, int y3, int W1, int W2, int W3, float w_t) {
     const int y1_base = y3 << 2;
     const int x1_base = x3 << 2;
 
@@ -473,12 +502,12 @@ __device__ __forceinline__ void run_scales_plane(
     for (int r = 0; r < 4; ++r) {
         SrcT row_in[4];
         size_t off1 = static_cast<size_t>(y1_base + r) * W1 + x1_base;
-        load4_t<SrcT>(src + off1, row_in);
+        load4_t<SrcT, ALIGNED>(src + off1, row_in);
 #pragma unroll
         for (int c = 0; c < 4; ++c) {
             s1[r][c] = scale_round_t<DstT>(cast_t<DstT, SrcT>(row_in[c]), w_t);
         }
-        store4_t<DstT>(dst_l1 + off1, s1[r]);
+        store4_t<DstT, ALIGNED>(dst_l1 + off1, s1[r]);
     }
 
     const int y2_base = y3 << 1;
@@ -493,7 +522,7 @@ __device__ __forceinline__ void run_scales_plane(
             DstT interp = float_to_t<DstT>(avg);
             out2[dx] = IS_FLOW ? scale_round_t<DstT>(interp, 0.5f) : interp;
         }
-        store2_t<DstT>(dst_l2 + static_cast<size_t>(y2_base + dy) * W2 + x2_base, out2[0], out2[1]);
+        store2_t<DstT, ALIGNED>(dst_l2 + static_cast<size_t>(y2_base + dy) * W2 + x2_base, out2[0], out2[1]);
     }
 
     float avg3 = 0.25f * (float(s1[1][1]) + float(s1[1][2]) + float(s1[2][1]) + float(s1[2][2]));
@@ -501,7 +530,7 @@ __device__ __forceinline__ void run_scales_plane(
     dst_l3[static_cast<size_t>(y3) * W3 + x3] = IS_FLOW ? scale_round_t<DstT>(interp3, 0.25f) : interp3;
 }
 
-template <class FlowInT, class FlowOutT, class MetricT>
+template <class FlowInT, class FlowOutT, class MetricT, bool ALIGNED>
 __global__ void __launch_bounds__(256, 4)
 projection_scales_t_kernel(
     const FlowInT* __restrict__ flow,
@@ -515,30 +544,87 @@ projection_scales_t_kernel(
     MetricT* __restrict__ metric_l3,
     float t_scalar,
     float one_minus_t_scalar,
-    const float* __restrict__ d_t) {
+    const float* __restrict__ d_t,
+    int H1,
+    int W1) {
+    const int H2 = H1 >> 1, W2 = W1 >> 1;
+    const int H3 = H1 >> 2, W3 = W1 >> 2;
     const int x3 = blockIdx.x * 16 + threadIdx.x;
     const int y3 = blockIdx.y * 16 + threadIdx.y;
-    if (x3 >= 240 || y3 >= 136)
+    if (x3 >= W3 || y3 >= H3)
         return;
     const int plane = blockIdx.z; // 0..3 flow, 4..5 metric
     const float t = (d_t != nullptr) ? *d_t : t_scalar;
     const float om_t = (d_t != nullptr) ? (1.0f - t) : one_minus_t_scalar;
-    constexpr size_t N1 = 544ull * 960ull;
-    constexpr size_t N2 = 272ull * 480ull;
-    constexpr size_t N3 = 136ull * 240ull;
+    const size_t N1 = static_cast<size_t>(H1) * static_cast<size_t>(W1);
+    const size_t N2 = static_cast<size_t>(H2) * static_cast<size_t>(W2);
+    const size_t N3 = static_cast<size_t>(H3) * static_cast<size_t>(W3);
 
     if (plane < 4) {
         const float w_t = (plane < 2) ? t : om_t;
-        run_scales_plane<FlowInT, FlowOutT, true>(
+        run_scales_plane<FlowInT, FlowOutT, true, ALIGNED>(
             flow + plane * N1, flow_l1 + plane * N1, flow_l2 + plane * N2, flow_l3 + plane * N3,
-            x3, y3, w_t);
+            x3, y3, W1, W2, W3, w_t);
     } else {
         const int mp = plane - 4;
         const float w_t = (mp == 0) ? t : om_t;
         const MetricT* msrc = (mp == 0) ? metric0 : metric1;
-        run_scales_plane<MetricT, MetricT, false>(
+        run_scales_plane<MetricT, MetricT, false, ALIGNED>(
             msrc, metric_l1 + mp * N1, metric_l2 + mp * N2, metric_l3 + mp * N3,
-            x3, y3, w_t);
+            x3, y3, W1, W2, W3, w_t);
+    }
+}
+
+template <bool ALIGNED>
+static void launch_projection_scales_typed(
+    dim3 grid, dim3 block,
+    const void* flow, const void* metric0, const void* metric1,
+    void* flow_l1, void* flow_l2, void* flow_l3,
+    void* metric_l1, void* metric_l2, void* metric_l3,
+    float t_scalar, float one_minus_t_scalar, const float* d_t,
+    int h1, int w1, int fp32_flow, int fp32_metric, cudaStream_t stream) {
+    if (fp32_flow == 1) {
+        if (fp32_metric) {
+            projection_scales_t_kernel<float, float, float, ALIGNED><<<grid, block, 0, stream>>>(
+                (const float*)flow, (const float*)metric0, (const float*)metric1,
+                (float*)flow_l1, (float*)flow_l2, (float*)flow_l3,
+                (float*)metric_l1, (float*)metric_l2, (float*)metric_l3,
+                t_scalar, one_minus_t_scalar, d_t, h1, w1);
+        } else {
+            projection_scales_t_kernel<float, float, half, ALIGNED><<<grid, block, 0, stream>>>(
+                (const float*)flow, (const half*)metric0, (const half*)metric1,
+                (float*)flow_l1, (float*)flow_l2, (float*)flow_l3,
+                (half*)metric_l1, (half*)metric_l2, (half*)metric_l3,
+                t_scalar, one_minus_t_scalar, d_t, h1, w1);
+        }
+    } else if (fp32_flow == 2) {
+        if (fp32_metric) {
+            projection_scales_t_kernel<half, float, float, ALIGNED><<<grid, block, 0, stream>>>(
+                (const half*)flow, (const float*)metric0, (const float*)metric1,
+                (float*)flow_l1, (float*)flow_l2, (float*)flow_l3,
+                (float*)metric_l1, (float*)metric_l2, (float*)metric_l3,
+                t_scalar, one_minus_t_scalar, d_t, h1, w1);
+        } else {
+            projection_scales_t_kernel<half, float, half, ALIGNED><<<grid, block, 0, stream>>>(
+                (const half*)flow, (const half*)metric0, (const half*)metric1,
+                (float*)flow_l1, (float*)flow_l2, (float*)flow_l3,
+                (half*)metric_l1, (half*)metric_l2, (half*)metric_l3,
+                t_scalar, one_minus_t_scalar, d_t, h1, w1);
+        }
+    } else {
+        if (fp32_metric) {
+            projection_scales_t_kernel<half, half, float, ALIGNED><<<grid, block, 0, stream>>>(
+                (const half*)flow, (const float*)metric0, (const float*)metric1,
+                (half*)flow_l1, (half*)flow_l2, (half*)flow_l3,
+                (float*)metric_l1, (float*)metric_l2, (float*)metric_l3,
+                t_scalar, one_minus_t_scalar, d_t, h1, w1);
+        } else {
+            projection_scales_t_kernel<half, half, half, ALIGNED><<<grid, block, 0, stream>>>(
+                (const half*)flow, (const half*)metric0, (const half*)metric1,
+                (half*)flow_l1, (half*)flow_l2, (half*)flow_l3,
+                (half*)metric_l1, (half*)metric_l2, (half*)metric_l3,
+                t_scalar, one_minus_t_scalar, d_t, h1, w1);
+        }
     }
 }
 
@@ -547,52 +633,49 @@ static int launch_projection_scales_impl(
     void* flow_l1, void* flow_l2, void* flow_l3,
     void* metric_l1, void* metric_l2, void* metric_l3,
     float t_scalar, float one_minus_t_scalar, const float* d_t,
+    int h1, int w1,
     int fp32_flow, int fp32_metric, cudaStream_t stream) {
+    if (!flow || !metric0 || !metric1 || !flow_l1 || !flow_l2 || !flow_l3 ||
+        !metric_l1 || !metric_l2 || !metric_l3)
+        return cudaErrorInvalidValue;
+    if (h1 <= 0 || w1 <= 0 || (h1 & 3) != 0 || (w1 & 3) != 0)
+        return cudaErrorInvalidValue;
+    if (d_t != nullptr && (reinterpret_cast<uintptr_t>(d_t) & 3u) != 0u)
+        return cudaErrorInvalidValue;
+
+    const size_t fin_elem  = (fp32_flow == 1) ? 4u : 2u;
+    const size_t fout_elem = (fp32_flow == 1 || fp32_flow == 2) ? 4u : 2u;
+    const size_t met_elem  = fp32_metric ? 4u : 2u;
+    auto is_aln = [](const void* p, size_t a) -> bool {
+        return (reinterpret_cast<uintptr_t>(p) & (a - 1u)) == 0u;
+    };
+    if (!is_aln(flow, fin_elem) ||
+        !is_aln(flow_l1, fout_elem) || !is_aln(flow_l2, fout_elem) || !is_aln(flow_l3, fout_elem) ||
+        !is_aln(metric0, met_elem) || !is_aln(metric1, met_elem) ||
+        !is_aln(metric_l1, met_elem) || !is_aln(metric_l2, met_elem) || !is_aln(metric_l3, met_elem))
+        return cudaErrorInvalidValue;
+
+    const bool vec_aligned =
+        is_aln(flow, 4u * fin_elem) &&
+        is_aln(flow_l1, 4u * fout_elem) && is_aln(flow_l2, 2u * fout_elem) &&
+        is_aln(metric0, 4u * met_elem) && is_aln(metric1, 4u * met_elem) &&
+        is_aln(metric_l1, 4u * met_elem) && is_aln(metric_l2, 2u * met_elem);
+
     // fp32_flow: 0 = FP16 in -> FP16 out, 1 = FP32 in -> FP32 out, 2 = FP16 in -> FP32 out
-    dim3 grid((240 + 15) / 16, (136 + 15) / 16, 6);
+    const int h3 = h1 >> 2;
+    const int w3 = w1 >> 2;
+    dim3 grid((w3 + 15) / 16, (h3 + 15) / 16, 6);
     dim3 block(16, 16, 1);
-    if (fp32_flow == 1) {
-        if (fp32_metric) {
-            projection_scales_t_kernel<float, float, float><<<grid, block, 0, stream>>>(
-                (const float*)flow, (const float*)metric0, (const float*)metric1,
-                (float*)flow_l1, (float*)flow_l2, (float*)flow_l3,
-                (float*)metric_l1, (float*)metric_l2, (float*)metric_l3,
-                t_scalar, one_minus_t_scalar, d_t);
-        } else {
-            projection_scales_t_kernel<float, float, half><<<grid, block, 0, stream>>>(
-                (const float*)flow, (const half*)metric0, (const half*)metric1,
-                (float*)flow_l1, (float*)flow_l2, (float*)flow_l3,
-                (half*)metric_l1, (half*)metric_l2, (half*)metric_l3,
-                t_scalar, one_minus_t_scalar, d_t);
-        }
-    } else if (fp32_flow == 2) {
-        if (fp32_metric) {
-            projection_scales_t_kernel<half, float, float><<<grid, block, 0, stream>>>(
-                (const half*)flow, (const float*)metric0, (const float*)metric1,
-                (float*)flow_l1, (float*)flow_l2, (float*)flow_l3,
-                (float*)metric_l1, (float*)metric_l2, (float*)metric_l3,
-                t_scalar, one_minus_t_scalar, d_t);
-        } else {
-            projection_scales_t_kernel<half, float, half><<<grid, block, 0, stream>>>(
-                (const half*)flow, (const half*)metric0, (const half*)metric1,
-                (float*)flow_l1, (float*)flow_l2, (float*)flow_l3,
-                (half*)metric_l1, (half*)metric_l2, (half*)metric_l3,
-                t_scalar, one_minus_t_scalar, d_t);
-        }
+    if (vec_aligned) {
+        launch_projection_scales_typed<true>(
+            grid, block, flow, metric0, metric1, flow_l1, flow_l2, flow_l3,
+            metric_l1, metric_l2, metric_l3, t_scalar, one_minus_t_scalar, d_t,
+            h1, w1, fp32_flow, fp32_metric, stream);
     } else {
-        if (fp32_metric) {
-            projection_scales_t_kernel<half, half, float><<<grid, block, 0, stream>>>(
-                (const half*)flow, (const float*)metric0, (const float*)metric1,
-                (half*)flow_l1, (half*)flow_l2, (half*)flow_l3,
-                (float*)metric_l1, (float*)metric_l2, (float*)metric_l3,
-                t_scalar, one_minus_t_scalar, d_t);
-        } else {
-            projection_scales_t_kernel<half, half, half><<<grid, block, 0, stream>>>(
-                (const half*)flow, (const half*)metric0, (const half*)metric1,
-                (half*)flow_l1, (half*)flow_l2, (half*)flow_l3,
-                (half*)metric_l1, (half*)metric_l2, (half*)metric_l3,
-                t_scalar, one_minus_t_scalar, d_t);
-        }
+        launch_projection_scales_typed<false>(
+            grid, block, flow, metric0, metric1, flow_l1, flow_l2, flow_l3,
+            metric_l1, metric_l2, metric_l3, t_scalar, one_minus_t_scalar, d_t,
+            h1, w1, fp32_flow, fp32_metric, stream);
     }
     return cudaGetLastError();
 }
@@ -659,6 +742,19 @@ API int project_head(const half* a, const half* b, const void* f0, const void* f
     return launch_projection<true>(a, b, f0, f1, m0, m1, workspace, output, c, h, w, fp32_flow, fp32_metric, slope, stream);
 }
 
+API int projection_scales_t_dt_hw(
+    const void* flow, const void* metric0, const void* metric1,
+    void* flow_l1, void* flow_l2, void* flow_l3,
+    void* metric_l1, void* metric_l2, void* metric_l3,
+    float t_scalar, const float* d_t,
+    int h1, int w1,
+    int fp32_flow, int fp32_metric,
+    cudaStream_t stream) {
+    return launch_projection_scales_impl(
+        flow, metric0, metric1, flow_l1, flow_l2, flow_l3, metric_l1, metric_l2, metric_l3,
+        t_scalar, 1.0f - t_scalar, d_t, h1, w1, fp32_flow, fp32_metric, stream);
+}
+
 API int projection_scales_t_dt(
     const void* flow, const void* metric0, const void* metric1,
     void* flow_l1, void* flow_l2, void* flow_l3,
@@ -668,7 +764,7 @@ API int projection_scales_t_dt(
     cudaStream_t stream) {
     return launch_projection_scales_impl(
         flow, metric0, metric1, flow_l1, flow_l2, flow_l3, metric_l1, metric_l2, metric_l3,
-        t_scalar, 1.0f - t_scalar, d_t, fp32_flow, fp32_metric, stream);
+        t_scalar, 1.0f - t_scalar, d_t, 544, 960, fp32_flow, fp32_metric, stream);
 }
 
 API int projection_scales_t(
@@ -680,5 +776,5 @@ API int projection_scales_t(
     cudaStream_t stream) {
     return launch_projection_scales_impl(
         flow, metric0, metric1, flow_l1, flow_l2, flow_l3, metric_l1, metric_l2, metric_l3,
-        t, one_minus_t, nullptr, fp32_flow, fp32_metric, stream);
+        t, one_minus_t, nullptr, 544, 960, fp32_flow, fp32_metric, stream);
 }

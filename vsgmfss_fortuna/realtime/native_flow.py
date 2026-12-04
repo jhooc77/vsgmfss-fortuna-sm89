@@ -134,8 +134,17 @@ def pack_windows(features, layout, rows=16):
 
 
 class NativeFlow(FullFlow):
-    def __init__(self, directory, device, *, encoder_plan=None, backbone=None):
-        super().__init__(device=device)
+    def __init__(
+        self,
+        directory,
+        device,
+        *,
+        encoder_plan=None,
+        backbone=None,
+        size=(544, 960),
+        weights=None,
+    ):
+        super().__init__(weights=weights, device=device, size=size)
         self._attention_device = device
         self._lazy_attention = None
         self.use_fused_projections = (

@@ -210,14 +210,23 @@ def _replace_instance_norm(module):
             _replace_instance_norm(child)
 
 
+def _normalize_device(device):
+    if device is None:
+        return None
+    if isinstance(device, int) and not isinstance(device, bool):
+        return torch.device("cuda", device)
+    return torch.device(device)
+
+
 class _Windows(nn.Module):
     """Index maps among raster order and the two Swin window orders."""
-    def __init__(self, h, w, splits, *, window_attn_fn=_window_attention_torch):
+    def __init__(self, h, w, splits, *, window_attn_fn=_window_attention_torch, device=None):
         super().__init__()
         self.h, self.w, self.splits = h, w, splits
         self.wh, self.ww = h // splits, w // splits
         self._window_attn_fn = window_attn_fn
-        grid = torch.arange(h * w).reshape(h, w)
+        dev = _normalize_device(device)
+        grid = torch.arange(h * w, device=dev).reshape(h, w)
         shifted = torch.roll(grid, (-(self.wh // 2), -(self.ww // 2)), (0, 1))
 
         def pack(p):
@@ -229,7 +238,7 @@ class _Windows(nn.Module):
         self.register_buffer("to_shifted", order.argsort()[shifted_order])
         self.register_buffer("from_shifted", shifted_order.argsort()[order])
         self.register_buffer("unpack_final", shifted_order.argsort())
-        tile = PositionEmbeddingSine(64)(torch.empty(1, 1, self.wh, self.ww))
+        tile = PositionEmbeddingSine(64)(torch.empty(1, 1, self.wh, self.ww, device=dev))
         self.register_buffer("position", tile.repeat(1, 1, splits, splits).half())
         # Contiguous [wh*ww, 128] window-local position table (shared by all windows).
         self.register_buffer(
@@ -271,7 +280,7 @@ class _Windows(nn.Module):
                     offs.append(off)
                     lens.append(length)
                     rows.append(row0)
-            return torch.tensor([offs, lens, rows], dtype=torch.int32)
+            return torch.tensor([offs, lens, rows], dtype=torch.int32, device=dev)
 
         self.register_buffer("subwin_tiles_128", build_tiles(spans, 128), persistent=False)
         self.register_buffer("subwin_tiles_64", build_tiles(spans, 64), persistent=False)
@@ -356,18 +365,36 @@ class FullFlow(nn.Module):
         else:
             weights_path = Path(weights)
 
+        target_device = _normalize_device(device)
         model = GMFlow()
         model.load_state_dict(torch.load(weights_path, weights_only=True, map_location="cpu"))
         _replace_instance_norm(model.backbone)
-        self.model = model.half().to(memory_format=torch.channels_last)
-        self.coarse = _Windows(h // 8, w // 8, 2, window_attn_fn=self._window_attention)
-        self.fine = _Windows(h // 4, w // 4, 8, window_attn_fn=self._window_attention)
-        self.register_buffer("mean", torch.tensor([.485, .456, .406]).reshape(1, 3, 1, 1))
-        self.register_buffer("std", torch.tensor([.229, .224, .225]).reshape(1, 3, 1, 1))
-        y, x = torch.meshgrid(torch.arange(self.fine.h), torch.arange(self.fine.w), indexing="ij")
+        self.model = model.to(device=target_device).half().to(memory_format=torch.channels_last)
+        self.coarse = _Windows(
+            h // 8, w // 8, 2, window_attn_fn=self._window_attention, device=target_device
+        )
+        self.fine = _Windows(
+            h // 4, w // 4, 8, window_attn_fn=self._window_attention, device=target_device
+        )
+        self.register_buffer(
+            "mean",
+            torch.tensor([.485, .456, .406], device=target_device).reshape(1, 3, 1, 1),
+        )
+        self.register_buffer(
+            "std",
+            torch.tensor([.229, .224, .225], device=target_device).reshape(1, 3, 1, 1),
+        )
+        y, x = torch.meshgrid(
+            torch.arange(self.fine.h, device=target_device),
+            torch.arange(self.fine.w, device=target_device),
+            indexing="ij",
+        )
         self.register_buffer("xy", torch.stack((x, y), dim=-1).float())
-        self.register_buffer("span", torch.tensor([self.fine.w - 1, self.fine.h - 1], dtype=torch.float32))
-        self.requires_grad_(False).eval().to(device=device)
+        self.register_buffer(
+            "span",
+            torch.tensor([self.fine.w - 1, self.fine.h - 1], dtype=torch.float32, device=target_device),
+        )
+        self.requires_grad_(False).eval().to(device=target_device)
 
     @torch.inference_mode()
     def forward(self, a, b):

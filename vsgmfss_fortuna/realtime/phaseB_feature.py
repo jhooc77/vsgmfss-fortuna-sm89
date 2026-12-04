@@ -73,6 +73,30 @@ def _library():
         ctypes.c_void_p,
     ]
     lib.feature_l2_run.restype = ctypes.c_int
+    if hasattr(lib, "feature_l2_workspace_bytes_hw"):
+        lib.feature_l2_workspace_bytes_hw.argtypes = [
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+        ]
+        lib.feature_l2_workspace_bytes_hw.restype = ctypes.c_size_t
+    if hasattr(lib, "feature_l2_run_hw"):
+        lib.feature_l2_run_hw.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(_FeatureL2Weights),
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_void_p,
+        ]
+        lib.feature_l2_run_hw.restype = ctypes.c_int
     if hasattr(lib, "feature_l2_query_occupancy"):
         lib.feature_l2_query_occupancy.argtypes = [ctypes.POINTER(ctypes.c_int)]
         lib.feature_l2_query_occupancy.restype = ctypes.c_int
@@ -164,7 +188,7 @@ def _pack_conv3x3_weight(w_f32: torch.Tensor, device: torch.device, name: str = 
 
 
 class PhaseBFeatureEngine:
-    """Drop-in SM89 4-band L2-resident replacement for ``feature_native_phase16`` TRT engine."""
+    """Drop-in SM89 L2-resident FeatureNet engine supporting arbitrary ceil64 L1 sizes."""
 
     VALID_MODES = (0, 1, 2, 3, 4)
     INPUT_SHAPE = (1, 16, 544, 960)
@@ -174,16 +198,41 @@ class PhaseBFeatureEngine:
         ("level3", (1, 192, 136, 240)),
     )
 
+    @staticmethod
+    def _default_schedule(height: int, width: int) -> tuple[int, int]:
+        """Select optimal L2-resident (num_bands, mode) for L1 dimensions (height, width)."""
+        if (height, width) == (544, 960):
+            return 4, 4
+        a1_full_bytes = height * width * 128
+        if a1_full_bytes <= 20 * 1024 * 1024:
+            return 1, 3
+        a2_full_bytes = (height // 2) * (width // 2) * 256
+        mode = 0 if a2_full_bytes > 64 * 1024 * 1024 else 4
+        limit = 22 * 1024 * 1024
+        n4 = height // 4
+        # Prefer exact divisor of height // 4 so every band has equal multiple-of-4 height.
+        for b in range(2, n4 + 1):
+            if n4 % b == 0:
+                bh1 = (n4 // b) * 4
+                if (bh1 + 2) * width * 128 <= limit:
+                    return b, mode
+        # Fallback to balanced uneven multiple-of-4 bands if no exact divisor fits limit.
+        for b in range(2, n4 + 1):
+            max_bh1 = ((n4 + b - 1) // b) * 4
+            if (max_bh1 + 2) * width * 128 <= limit:
+                return b, mode
+        return n4, mode
+
     @classmethod
-    def _validate_schedule(cls, num_bands: int, mode: int) -> None:
+    def _validate_schedule(cls, num_bands: int, mode: int, height: int = 544) -> None:
         if mode not in cls.VALID_MODES:
             raise ValueError(f"Unsupported FeatureNet schedule mode {mode}; expected one of {cls.VALID_MODES}")
         if num_bands < 1:
             raise ValueError(f"num_bands must be >= 1, got {num_bands}")
-        if num_bands > 1 and mode != 3 and (544 % num_bands != 0 or (544 // num_bands) % 4 != 0):
+        if num_bands > 1 and mode != 3 and num_bands > (height // 4):
             raise ValueError(
-                f"num_bands={num_bands} incompatible with 544-row banded mode={mode} "
-                "(requires 544 % num_bands == 0 and (544 // num_bands) % 4 == 0)"
+                f"num_bands={num_bands} incompatible with {height}-row banded mode={mode} "
+                f"(requires 1 <= num_bands <= {height // 4})"
             )
 
     def __init__(
@@ -191,21 +240,51 @@ class PhaseBFeatureEngine:
         weights_path: str | Path | None = None,
         *,
         device: str | torch.device = "cuda",
-        num_bands: int = 4,
-        mode: int = 4,
+        height: int = 544,
+        width: int = 960,
+        num_bands: int | None = None,
+        mode: int | None = None,
         tile_flags: int = 0,
     ):
         self.device = torch.empty(0, device=device).device
         if self.device.type != "cuda":
             raise ValueError("PhaseBFeatureEngine requires a CUDA device")
-        self._validate_schedule(int(num_bands), int(mode))
-        self.num_bands = int(num_bands)
-        self.mode = int(mode)
+        if (
+            isinstance(height, bool)
+            or isinstance(width, bool)
+            or not isinstance(height, int)
+            or not isinstance(width, int)
+        ):
+            raise ValueError(f"Expected integer L1 dimensions (height, width), got ({height!r}, {width!r})")
+        if height < 4 or width < 4 or (height % 4) != 0 or (width % 4) != 0:
+            raise ValueError(
+                f"PhaseBFeatureEngine requires height>=4, width>=4 divisible by 4, got ({height}, {width})"
+            )
+        self.height = int(height)
+        self.width = int(width)
+
+        auto_bands, auto_mode = self._default_schedule(self.height, self.width)
+        if num_bands is not None and (isinstance(num_bands, bool) or not isinstance(num_bands, int)):
+            raise ValueError(f"num_bands must be an integer, got {num_bands!r}")
+        if mode is not None and (isinstance(mode, bool) or not isinstance(mode, int)):
+            raise ValueError(f"mode must be an integer, got {mode!r}")
+        sel_bands = auto_bands if num_bands is None else int(num_bands)
+        sel_mode = auto_mode if mode is None else int(mode)
+        self._validate_schedule(sel_bands, sel_mode, self.height)
+        self.num_bands = sel_bands
+        self.mode = sel_mode
         self.tile_flags = int(tile_flags)
 
+        self.input_shape = (1, 16, self.height, self.width)
+        self.output_shapes = (
+            ("level1", (1, 64, self.height, self.width)),
+            ("level2", (1, 128, self.height // 2, self.width // 2)),
+            ("level3", (1, 192, self.height // 4, self.width // 4)),
+        )
+
         # Match InterleavedEngine.ins / .outs contract expected by NativeMidpoint
-        self.ins = [("input0", self.INPUT_SHAPE, torch.channels_last)]
-        self.outs = [(name, shape, torch.channels_last) for name, shape in self.OUTPUT_SHAPES]
+        self.ins = [("input0", self.input_shape, torch.channels_last)]
+        self.outs = [(name, shape, torch.channels_last) for name, shape in self.output_shapes]
 
         self._lib = _library()
         with torch.cuda.device(self.device):
@@ -330,8 +409,24 @@ class PhaseBFeatureEngine:
         )
 
         # Pre-allocated L2-friendly band scratchpad (CUDA-graph safe, zero dynamic alloc)
-        ws_bytes = self._lib.feature_l2_workspace_bytes(self.num_bands, self.mode)
+        ws_bytes = self._query_workspace_bytes(self.num_bands, self.mode)
         self._workspace = torch.empty(ws_bytes, dtype=torch.uint8, device=self.device)
+
+    def _query_workspace_bytes(self, num_bands: int, mode: int) -> int:
+        if hasattr(self._lib, "feature_l2_workspace_bytes_hw"):
+            need = int(self._lib.feature_l2_workspace_bytes_hw(self.height, self.width, num_bands, mode))
+        elif (self.height, self.width) == (544, 960):
+            need = int(self._lib.feature_l2_workspace_bytes(num_bands, mode))
+        else:
+            raise RuntimeError(
+                f"Loaded feature_l2_engine.dll lacks feature_l2_workspace_bytes_hw for {(self.height, self.width)}"
+            )
+        if need <= 0:
+            raise ValueError(
+                f"Invalid FeatureNet workspace size {need} for {(self.height, self.width)} "
+                f"num_bands={num_bands} mode={mode}"
+            )
+        return need
 
     @property
     def workspace_bytes(self) -> int:
@@ -348,8 +443,8 @@ class PhaseBFeatureEngine:
                 raise RuntimeError("Cannot call set_schedule() during CUDA graph capture")
         new_bands = self.num_bands if num_bands is None else int(num_bands)
         new_mode = self.mode if mode is None else int(mode)
-        self._validate_schedule(new_bands, new_mode)
-        need = int(self._lib.feature_l2_workspace_bytes(new_bands, new_mode))
+        self._validate_schedule(new_bands, new_mode, self.height)
+        need = self._query_workspace_bytes(new_bands, new_mode)
         if need > self._workspace.numel():
             if self._workspace_locked:
                 raise RuntimeError(
@@ -399,7 +494,7 @@ class PhaseBFeatureEngine:
             )
 
     def _validate_input(self, x: torch.Tensor):
-        self._validate_aligned_hwc16(x, self.INPUT_SHAPE, "input0")
+        self._validate_aligned_hwc16(x, self.input_shape, "input0")
 
     @torch.inference_mode()
     def forward_into(
@@ -412,7 +507,7 @@ class PhaseBFeatureEngine:
         """Run FeatureNet asynchronously into pre-allocated HWC8 output buffers."""
         self._validate_input(x_phase16)
         outs = [level1, level2, level3]
-        for (name, shape), t in zip(self.OUTPUT_SHAPES, outs, strict=True):
+        for (name, shape), t in zip(self.output_shapes, outs, strict=True):
             self._validate_aligned_hwc16(t, shape, name)
 
         with torch.cuda.device(self.device):
@@ -428,18 +523,38 @@ class PhaseBFeatureEngine:
             level2.record_stream(stream)
             level3.record_stream(stream)
             self._workspace.record_stream(stream)
-            err = self._lib.feature_l2_run(
-                x_phase16.data_ptr(),
-                ctypes.byref(self._c_weights),
-                self._workspace.data_ptr(),
-                level1.data_ptr(),
-                level2.data_ptr(),
-                level3.data_ptr(),
-                self.num_bands,
-                self.mode,
-                self.tile_flags,
-                stream.cuda_stream,
-            )
+            if hasattr(self._lib, "feature_l2_run_hw"):
+                err = self._lib.feature_l2_run_hw(
+                    x_phase16.data_ptr(),
+                    ctypes.byref(self._c_weights),
+                    self._workspace.data_ptr(),
+                    level1.data_ptr(),
+                    level2.data_ptr(),
+                    level3.data_ptr(),
+                    self.height,
+                    self.width,
+                    self.num_bands,
+                    self.mode,
+                    self.tile_flags,
+                    stream.cuda_stream,
+                )
+            elif (self.height, self.width) == (544, 960):
+                err = self._lib.feature_l2_run(
+                    x_phase16.data_ptr(),
+                    ctypes.byref(self._c_weights),
+                    self._workspace.data_ptr(),
+                    level1.data_ptr(),
+                    level2.data_ptr(),
+                    level3.data_ptr(),
+                    self.num_bands,
+                    self.mode,
+                    self.tile_flags,
+                    stream.cuda_stream,
+                )
+            else:
+                raise RuntimeError(
+                    f"Loaded feature_l2_engine.dll lacks feature_l2_run_hw for {(self.height, self.width)}"
+                )
             if err:
                 raise RuntimeError(f"feature_l2_run CUDA error {err}")
             if not capturing:
@@ -449,22 +564,22 @@ class PhaseBFeatureEngine:
 
     @torch.inference_mode()
     def __call__(self, x_phase16: torch.Tensor) -> list[torch.Tensor]:
-        """Drop-in callable matching InterleavedEngine('feature_native_phase16', (1088, 1920))."""
+        """Drop-in callable matching InterleavedEngine('feature_native_phase16', size)."""
         self._validate_input(x_phase16)
         level1 = torch.empty(
-            self.OUTPUT_SHAPES[0][1],
+            self.output_shapes[0][1],
             device=self.device,
             dtype=torch.float16,
             memory_format=torch.channels_last,
         )
         level2 = torch.empty(
-            self.OUTPUT_SHAPES[1][1],
+            self.output_shapes[1][1],
             device=self.device,
             dtype=torch.float16,
             memory_format=torch.channels_last,
         )
         level3 = torch.empty(
-            self.OUTPUT_SHAPES[2][1],
+            self.output_shapes[2][1],
             device=self.device,
             dtype=torch.float16,
             memory_format=torch.channels_last,
@@ -476,14 +591,18 @@ def make_feature_l2_engine(
     *,
     weights_path: str | Path | None = None,
     device: str | torch.device = "cuda",
-    num_bands: int = 4,
-    mode: int = 4,
+    height: int = 544,
+    width: int = 960,
+    num_bands: int | None = None,
+    mode: int | None = None,
     tile_flags: int = 0,
 ) -> PhaseBFeatureEngine:
     """Factory returning a ready-to-use PhaseBFeatureEngine drop-in for NativeMidpoint."""
     return PhaseBFeatureEngine(
         weights_path=weights_path,
         device=device,
+        height=height,
+        width=width,
         num_bands=num_bands,
         mode=mode,
         tile_flags=tile_flags,

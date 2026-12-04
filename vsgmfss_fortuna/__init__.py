@@ -5,14 +5,21 @@ import os
 from fractions import Fraction
 from threading import Lock
 
+# Configure CUDA driver environment before any CUDA context is created.
+# On SM89 / CUDA 13.0 WDDM, concurrent multi-node CUDA Graph replay across
+# >1 hardware work queues (e.g. GMFSS chained with ArtCNN in VapourSynth)
+# triggers driver-level SM warp exceptions (cudaErrorIllegalAddress /
+# cudaErrorMisalignedAddress). Mapping streams onto 1 hardware work queue
+# prevents the driver race while keeping SM-saturated throughput intact.
+os.environ.setdefault("CUDA_MODULE_LOADING", "LAZY")
+os.environ.setdefault("CUDA_DEVICE_MAX_CONNECTIONS", "1")
+
 import numpy as np
 import torch
 import torch.nn.functional as F
 import vapoursynth as vs
 
 __version__ = "1.0.0"
-
-os.environ["CUDA_MODULE_LOADING"] = "LAZY"
 
 model_dir = os.path.join(os.path.dirname(os.path.realpath(__file__)), "models")
 
